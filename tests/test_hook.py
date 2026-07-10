@@ -70,6 +70,31 @@ def test_find_symbol_assertions_ignores_ordinary_words(text):
     assert find_symbol_assertions(text) == []
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We found 12 genes in the screen.",
+        "We analysed 1000 genes.",
+        "Only 3 genes reached significance.",
+    ],
+)
+def test_a_bare_count_before_genes_is_not_a_symbol(text):
+    """`12 genes` must not resolve `12` against HGNC and block the turn."""
+    assert find_symbol_assertions(text) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "HOX genes are highly conserved.",
+        "The SEPT genes were renamed in 2020.",
+    ],
+)
+def test_a_plural_family_reference_is_not_a_claim_about_one_symbol(text):
+    """`HOX genes` names a family, not a symbol. Only the singular frame asserts."""
+    assert find_symbol_assertions(text) == []
+
+
 def test_find_rrids_captures_prefixed_identifiers():
     found = find_rrids("Antibody RRID:AB_2313772 and RRID:AB_9999999999 were used.")
 

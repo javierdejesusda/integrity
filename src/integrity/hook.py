@@ -28,7 +28,7 @@ from integrity.models import RridStatus, RridVerdict, SymbolVerdict
 _TOKEN = r"[A-Za-z0-9][A-Za-z0-9\-]{1,14}"
 
 _GENE_PREFIX = re.compile(rf"\bgenes?\s+({_TOKEN})\b", re.IGNORECASE)
-_GENE_SUFFIX = re.compile(rf"\b({_TOKEN})\s+genes?\b", re.IGNORECASE)
+_GENE_SUFFIX = re.compile(rf"\b({_TOKEN})\s+gene\b", re.IGNORECASE)
 _GENE_COPULA = re.compile(
     rf"\b({_TOKEN})\s+is\s+(not\s+)?(?:an?\s+)?(?:valid\s+|real\s+|human\s+|approved\s+)*gene\b",
     re.IGNORECASE,
@@ -110,9 +110,12 @@ class HookFinding:
 def _is_symbol_like(token: str) -> bool:
     """Reports whether a token could plausibly be a gene symbol.
 
-    A symbol either carries a digit, as in `TP53`, or is written in full upper
-    case, as in `MYC`. Ordinary prose words such as `valid`, `human` or `Our`
-    satisfy neither and are discarded before any lookup is attempted.
+    A symbol contains at least one letter, and either carries a digit, as in
+    `TP53`, or is written in full upper case, as in `MYC`. Ordinary prose words
+    such as `valid`, `human` or `Our` satisfy neither, and a bare count such as
+    the `12` in `12 genes` carries no letter. All are discarded before any
+    lookup is attempted, because a Stop hook that fires on ordinary prose is a
+    Stop hook nobody keeps installed.
 
     Args:
         token: A candidate captured from a sentence frame.
@@ -122,10 +125,10 @@ def _is_symbol_like(token: str) -> bool:
     """
     if token.upper() in _NOT_SYMBOLS:
         return False
-    letters = token.replace("-", "")
-    has_digit = any(character.isdigit() for character in letters)
-    is_upper = letters.isupper()
-    return has_digit or is_upper
+    body = token.replace("-", "")
+    if not any(character.isalpha() for character in body):
+        return False
+    return any(character.isdigit() for character in body) or body.isupper()
 
 
 def find_symbol_assertions(text: str) -> list[Assertion]:
