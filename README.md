@@ -45,6 +45,51 @@ The second line is the important one. `JUL25` is not a gene, so the tool decline
 claim corruption. A tool that resolves every date into a confident answer is a tool that
 hallucinates.
 
+## Run it on the paper that discovered the problem
+
+In 2016 Ziemann, Eren and El-Osta screened the literature and found that Excel had been
+silently eating gene symbols for years. Their Table S1 lists every affected supplementary
+file, and records, for each one, an example of the conversion they observed.
+
+Excel stored those records as typed date cells.
+
+```bash
+curl -sL 'https://static-content.springer.com/esm/art%3A10.1186%2Fs13059-016-1044-7/MediaObjects/13059_2016_1044_MOESM1_ESM.xlsx' -o TableS1.xlsx
+integrity scan TableS1.xlsx
+```
+
+```
+1213 cells cannot hold a gene symbol      (1203 typed dates, 10 coerced numbers)
+  1107  confirmed by HGNC                 91.3%
+    96  inconclusive, no reconstruction     7.9%
+    10  unrecoverable                       0.8%
+
+SEPT1 x222 -> SEPTIN1 (HGNC:2879)     MARCH1 x107 -> MARCHF1 (HGNC:26077)
+SEPT2  x55 -> SEPTIN2 (HGNC:7729)     SEP15   x50 -> SELENOF (HGNC:17705)
+```
+
+Fifteen seconds, 128 distinct registry lookups, and the file becomes machine-readable.
+
+This is not an accusation, and it should never be presented as one. The paper is *about*
+this failure mode, its authors are the people who raised the alarm, and the column in
+question is their own record of what Excel destroyed. That the corruption reached even a
+file documenting the corruption is the clearest possible evidence that no amount of care
+prevents it. Only tooling does.
+
+Two things this file taught the tool, which no unit test had:
+
+- `15-Sep` is **SEP15**, now SELENOF, not `SEPT15`. Septins stop at 14.
+- `1-Mar` is genuinely ambiguous. It reconstructs to **MARCH1** (MARCHF1) *or* **MARC1**
+  (MTARC1), and both are real genes. The tool reports both rather than picking one:
+
+```
+B3 holds '2005-09-01', which cannot be a gene symbol. SEPT1 is a human gene
+(HGNC:2879, approved as SEPTIN1). It could equally be SEP1. Flag for human review.
+```
+
+The 96 remaining refusals are mostly `OCT1`, an alias shared by several genes, and tokens
+such as `AUG1` that are not genes at all. The tool will not guess.
+
 ## Install
 
 ```bash

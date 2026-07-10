@@ -26,26 +26,28 @@ _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
 
 _MONTH_INDEX = {name: number for number, name in enumerate(_MONTHS, start=1)}
 
-_LEGACY_PREFIX = {
-    1: "JAN",
-    2: "FEB",
-    3: "MARCH",
-    4: "APR",
-    5: "MAY",
-    6: "JUN",
-    7: "JUL",
-    8: "AUG",
-    9: "SEPT",
-    10: "OCT",
-    11: "NOV",
-    12: "DEC",
+_LEGACY_PREFIXES = {
+    1: ("JAN",),
+    2: ("FEB",),
+    3: ("MARCH", "MARC"),
+    4: ("APR",),
+    5: ("MAY",),
+    6: ("JUN",),
+    7: ("JUL",),
+    8: ("AUG",),
+    9: ("SEPT", "SEP"),
+    10: ("OCT",),
+    11: ("NOV",),
+    12: ("DEC",),
 }
 
-_RENAMED_PREFIX = {"SEPT": "SEPTIN", "MARCH": "MARCHF"}
+_RENAMED_PREFIX = {"SEPT": "SEPTIN", "MARCH": "MARCHF", "MARC": "MTARC"}
 
 _GENE_HEADERS = frozenset(
     {"gene", "genes", "gene symbol", "gene symbols", "gene name", "symbol", "hgnc symbol"}
 )
+
+_GENE_HEADER_PHRASES = ("gene symbol", "gene name")
 
 _MONTH_ALTERNATION = "|".join(_MONTHS)
 _DAY_FIRST = re.compile(rf"^(\d{{1,2}})[-/ ]({_MONTH_ALTERNATION})$", re.IGNORECASE)
@@ -83,6 +85,9 @@ class CorruptionFinding:
 def is_gene_header(header: object) -> bool:
     """Reports whether a header names a column of gene symbols.
 
+    Real supplements rarely name the column exactly `Gene`, so a header that
+    merely contains `gene symbol` or `gene name` also qualifies.
+
     Columns of numeric gene identifiers, such as Entrez `gene_id`, are excluded
     on purpose: a bare integer there is expected, not evidence of coercion.
 
@@ -94,7 +99,10 @@ def is_gene_header(header: object) -> bool:
     """
     if not isinstance(header, str):
         return False
-    return re.sub(r"[_\s]+", " ", header).strip().lower() in _GENE_HEADERS
+    normalised = re.sub(r"[^a-z0-9]+", " ", header.lower()).strip()
+    if normalised in _GENE_HEADERS:
+        return True
+    return any(phrase in normalised for phrase in _GENE_HEADER_PHRASES)
 
 
 def parse_date_text(text: object) -> tuple[int, int] | None:
@@ -126,20 +134,24 @@ def recover_symbols(month: int, day: int) -> tuple[str, ...]:
     """Reconstructs the gene symbols a date cell could have been typed from.
 
     The day carries the family member number and the month carries the family
-    prefix, because Excel reads `SEPT2` as the second of September. Families
-    renamed by HGNC in 2020 yield both the legacy and the current spelling.
+    prefix, because Excel reads `SEPT2` as the second of September. A month can
+    stand for more than one family: `15-Sep` is SEP15, now SELENOF, rather than
+    a fifteenth septin, and `1-Mar` is MARCH1 or MARC1, both of which are real
+    genes. Families renamed by HGNC in 2020 yield the current spelling too.
 
     Args:
         month: Calendar month, 1 through 12.
         day: Calendar day, which becomes the family member number.
 
     Returns:
-        Candidate symbols, legacy spelling first.
+        Candidate symbols, most likely family first, legacy spelling before the
+        renamed one. The caller decides which of them a registry recognises.
     """
-    prefix = _LEGACY_PREFIX[month]
-    candidates = [f"{prefix}{day}"]
-    if renamed := _RENAMED_PREFIX.get(prefix):
-        candidates.append(f"{renamed}{day}")
+    candidates = []
+    for prefix in _LEGACY_PREFIXES[month]:
+        candidates.append(f"{prefix}{day}")
+        if renamed := _RENAMED_PREFIX.get(prefix):
+            candidates.append(f"{renamed}{day}")
     return tuple(candidates)
 
 

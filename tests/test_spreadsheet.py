@@ -49,13 +49,15 @@ def corrupted_workbook(tmp_path):
 @pytest.mark.parametrize(
     ("month", "day", "expected"),
     [
-        (9, 2, ("SEPT2", "SEPTIN2")),
-        (3, 1, ("MARCH1", "MARCHF1")),
+        (9, 2, ("SEPT2", "SEPTIN2", "SEP2")),
+        (3, 1, ("MARCH1", "MARCHF1", "MARC1", "MTARC1")),
+        (9, 15, ("SEPT15", "SEPTIN15", "SEP15")),
         (10, 4, ("OCT4",)),
         (12, 1, ("DEC1",)),
     ],
 )
-def test_recover_symbols_offers_legacy_and_renamed_candidates(month, day, expected):
+def test_recover_symbols_offers_every_family_a_month_can_stand_for(month, day, expected):
+    """`15-Sep` is SEP15 (SELENOF), not SEPT15. `1-Mar` may be MARCH1 or MARC1."""
     assert recover_symbols(month, day) == expected
 
 
@@ -83,8 +85,21 @@ def test_is_gene_header_accepts_common_spellings(header):
     assert is_gene_header(header)
 
 
-@pytest.mark.parametrize("header", ["logFC", "collection_date", "p_value", "", None])
+@pytest.mark.parametrize(
+    "header",
+    ["Example Gene Name Conversion", "Gene Symbol (HGNC)", "converted gene name"],
+)
+def test_is_gene_header_accepts_a_qualified_gene_column(header):
+    """Real supplements rarely name the column exactly `Gene`."""
+    assert is_gene_header(header)
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["logFC", "collection_date", "p_value", "", None, "gene_id", "Entrez Gene ID", "NCBI GeneID"],
+)
 def test_is_gene_header_rejects_other_columns(header):
+    """An identifier column holds integers by design, so it must never be scanned."""
     assert not is_gene_header(header)
 
 
@@ -94,19 +109,19 @@ def test_scan_finds_typed_date_cells_and_recovers_the_symbol(corrupted_workbook)
 
     typed = by_coord["A3"]
     assert typed.evidence is Evidence.DATE_CELL
-    assert typed.candidates == ("SEPT2", "SEPTIN2")
+    assert typed.candidates == ("SEPT2", "SEPTIN2", "SEP2")
     assert typed.sheet == "DE_genes"
 
     march = by_coord["A5"]
     assert march.evidence is Evidence.DATE_CELL
-    assert march.candidates == ("MARCH1", "MARCHF1")
+    assert march.candidates == ("MARCH1", "MARCHF1", "MARC1", "MTARC1")
 
 
 def test_scan_finds_date_shaped_text(corrupted_workbook):
     finding = {f.coordinate: f for f in scan_workbook(corrupted_workbook)}["A4"]
 
     assert finding.evidence is Evidence.DATE_TEXT
-    assert finding.candidates == ("SEPT2", "SEPTIN2")
+    assert finding.candidates == ("SEPT2", "SEPTIN2", "SEP2")
 
 
 def test_scan_flags_numeric_coercion_without_inventing_a_symbol(corrupted_workbook):

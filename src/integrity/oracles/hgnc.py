@@ -41,9 +41,14 @@ class HgncOracle:
                 returning the parsed JSON body.
         """
         self._fetch = fetch
+        self._cache: dict[str, SymbolVerdict] = {}
 
     def resolve(self, symbol: str) -> SymbolVerdict:
         """Resolves one token against HGNC.
+
+        Results are memoised for the life of the oracle, including negative
+        answers. A thousand-row supplement holds few distinct symbols, and a
+        corrupted column holds even fewer distinct dates.
 
         Args:
             symbol: A candidate gene symbol taken verbatim from a document.
@@ -55,7 +60,15 @@ class HgncOracle:
         query = symbol.strip()
         if not query:
             return SymbolVerdict(query=symbol, status=SymbolStatus.UNKNOWN)
+        if cached := self._cache.get(query):
+            return cached
 
+        verdict = self._resolve_uncached(query)
+        self._cache[query] = verdict
+        return verdict
+
+    def _resolve_uncached(self, query: str) -> SymbolVerdict:
+        """Walks the HGNC tiers for a symbol that is not yet cached."""
         escaped = quote(query, safe="")
         for tier, status in HGNC_TIERS:
             docs = self._fetch(f"fetch/{tier}/{escaped}")["response"]["docs"]

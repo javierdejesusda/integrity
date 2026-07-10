@@ -155,6 +155,28 @@ def test_blank_symbol_is_rejected_without_touching_the_network():
     assert seen == []
 
 
+def test_a_repeated_symbol_is_fetched_once():
+    """A thousand-row supplement holds few distinct symbols. Do not re-ask HGNC."""
+    oracle, seen = _oracle(
+        {"fetch/symbol/TP53": _docs({"symbol": "TP53", "hgnc_id": "HGNC:11998"})}
+    )
+
+    first = oracle.resolve("TP53")
+    second = oracle.resolve("TP53")
+
+    assert first == second
+    assert seen == ["fetch/symbol/TP53"]
+
+
+def test_a_repeated_unknown_symbol_is_also_fetched_once():
+    oracle, seen = _oracle({})
+
+    oracle.resolve("2-Sep")
+    oracle.resolve("2-Sep")
+
+    assert len(seen) == len(HGNC_TIERS), "a negative answer is cached too"
+
+
 @pytest.mark.network
 def test_live_hgnc_matches_the_recorded_contract():
     from integrity.oracles.hgnc import live_oracle

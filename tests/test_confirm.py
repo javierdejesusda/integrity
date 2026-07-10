@@ -55,23 +55,50 @@ def test_recovered_symbol_confirmed_by_hgnc_proves_corruption():
     assert result.hgnc_id == "HGNC:7729"
 
 
-def test_first_confirmable_candidate_wins_and_short_circuits():
-    calls = []
+def test_every_candidate_is_consulted_so_real_ambiguity_is_surfaced():
+    """`1-Mar` is MARCH1 or MARC1. Both are genes. Reporting only the first hides one."""
+    oracle = _oracle(
+        {
+            "MARCH1": SymbolVerdict("MARCH1", SymbolStatus.RENAMED, "MARCHF1", "HGNC:26077"),
+            "MARCHF1": SymbolVerdict("MARCHF1", SymbolStatus.APPROVED, "MARCHF1", "HGNC:26077"),
+            "MARC1": SymbolVerdict("MARC1", SymbolStatus.RENAMED, "MTARC1", "HGNC:26189"),
+            "MTARC1": SymbolVerdict("MTARC1", SymbolStatus.APPROVED, "MTARC1", "HGNC:26189"),
+        }
+    )
 
-    class _Counting:
-        def resolve(self, symbol):
-            calls.append(symbol)
-            return SymbolVerdict(
-                query=symbol,
-                status=SymbolStatus.RENAMED,
-                resolved_symbol="MARCHF1",
-                hgnc_id="HGNC:26077",
-            )
-
-    result = confirm_finding(_finding(Evidence.DATE_CELL, ("MARCH1", "MARCHF1")), _Counting())
+    result = confirm_finding(
+        _finding(Evidence.DATE_CELL, ("MARCH1", "MARCHF1", "MARC1", "MTARC1")), oracle
+    )
 
     assert result.confirmation is Confirmation.CONFIRMED
-    assert calls == ["MARCH1"], "a confirmed candidate must not trigger further lookups"
+    assert result.recovered_symbol == "MARCH1"
+    assert result.alternatives == ("MARC1",)
+    assert "MARC1" in result.summary
+
+
+def test_a_candidate_naming_the_same_gene_is_not_reported_as_an_alternative():
+    """MARCHF1 is MARCH1 renamed, not a competing reconstruction."""
+    oracle = _oracle(
+        {
+            "MARCH1": SymbolVerdict("MARCH1", SymbolStatus.RENAMED, "MARCHF1", "HGNC:26077"),
+            "MARCHF1": SymbolVerdict("MARCHF1", SymbolStatus.APPROVED, "MARCHF1", "HGNC:26077"),
+        }
+    )
+
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("MARCH1", "MARCHF1")), oracle)
+
+    assert result.alternatives == ()
+
+
+def test_a_later_candidate_confirms_when_earlier_ones_are_unknown():
+    """`15-Sep` reconstructs to SEP15 (SELENOF); SEPT15 is not a gene."""
+    oracle = _oracle({"SEP15": SymbolVerdict("SEP15", SymbolStatus.ALIAS, "SELENOF", "HGNC:17705")})
+
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("SEPT15", "SEPTIN15", "SEP15")), oracle)
+
+    assert result.confirmation is Confirmation.CONFIRMED
+    assert result.recovered_symbol == "SEP15"
+    assert result.approved_symbol == "SELENOF"
 
 
 def test_date_that_maps_to_no_real_gene_is_inconclusive_not_corruption():

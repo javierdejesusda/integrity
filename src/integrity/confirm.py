@@ -48,16 +48,22 @@ class ConfirmedFinding:
     recovered_symbol: str | None = None
     approved_symbol: str | None = None
     hgnc_id: str | None = None
+    alternatives: tuple[str, ...] = ()
 
     @property
     def summary(self) -> str:
         """A one-line, non-accusatory description suitable for a report."""
         where = f"{self.finding.sheet}!{self.finding.coordinate}"
         if self.confirmation is Confirmation.CONFIRMED:
+            others = (
+                f" It could equally be {' or '.join(self.alternatives)}."
+                if self.alternatives
+                else ""
+            )
             return (
                 f"{where} holds {self.finding.raw!r}, which cannot be a gene symbol. "
                 f"{self.recovered_symbol} is a human gene ({self.hgnc_id}, approved as "
-                f"{self.approved_symbol}). Flag for human review."
+                f"{self.approved_symbol}).{others} Flag for human review."
             )
         if self.confirmation is Confirmation.UNRECOVERABLE:
             return (
@@ -78,22 +84,36 @@ def confirm_finding(finding: CorruptionFinding, resolver: Resolver) -> Confirmed
         resolver: The naming authority to consult, typically `HgncOracle`.
 
     Returns:
-        The finding annotated with the authority's answer. Candidates are tried
-        in order and the first recognised one wins, so no further lookups are
-        issued once the corruption is established.
+        The finding annotated with the authority's answer. Every candidate is
+        consulted rather than stopping at the first hit, because a date can
+        reconstruct to two genuinely different genes. Candidates naming the same
+        gene as the primary reconstruction, such as a symbol and its renamed
+        form, are not reported as alternatives.
     """
     if finding.evidence is Evidence.NUMERIC_COERCION:
         return ConfirmedFinding(finding=finding, confirmation=Confirmation.UNRECOVERABLE)
 
-    for candidate in finding.candidates:
-        verdict = resolver.resolve(candidate)
-        if verdict.is_valid:
-            return ConfirmedFinding(
-                finding=finding,
-                confirmation=Confirmation.CONFIRMED,
-                recovered_symbol=candidate,
-                approved_symbol=verdict.resolved_symbol,
-                hgnc_id=verdict.hgnc_id,
-            )
+    recognised = [
+        (candidate, verdict)
+        for candidate in finding.candidates
+        if (verdict := resolver.resolve(candidate)).is_valid
+    ]
+    if not recognised:
+        return ConfirmedFinding(finding=finding, confirmation=Confirmation.INCONCLUSIVE)
 
-    return ConfirmedFinding(finding=finding, confirmation=Confirmation.INCONCLUSIVE)
+    primary, verdict = recognised[0]
+    seen_genes = {verdict.hgnc_id}
+    alternatives = []
+    for candidate, other in recognised[1:]:
+        if other.hgnc_id not in seen_genes:
+            seen_genes.add(other.hgnc_id)
+            alternatives.append(candidate)
+
+    return ConfirmedFinding(
+        finding=finding,
+        confirmation=Confirmation.CONFIRMED,
+        recovered_symbol=primary,
+        approved_symbol=verdict.resolved_symbol,
+        hgnc_id=verdict.hgnc_id,
+        alternatives=tuple(alternatives),
+    )
