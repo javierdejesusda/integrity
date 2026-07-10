@@ -10,9 +10,10 @@ does or does not know. A human decides what that means.
 
 import argparse
 import sys
+from collections import Counter
 from enum import Enum
 
-from integrity.confirm import confirm_finding
+from integrity.confirm import Confirmation, ConfirmedFinding, confirm_finding
 from integrity.extract.spreadsheet import parse_date_text, recover_symbols, scan_workbook
 from integrity.models import CellLineStatus
 
@@ -49,6 +50,41 @@ def format_line(token: str, ok: bool, detail: str) -> str:
         standing to call a scientist's work wrong.
     """
     return f"{'PASS  ' if ok else 'REVIEW'}  {token:<22} {detail}"
+
+
+def summarise_scan(results: list[ConfirmedFinding]) -> list[str]:
+    """Renders a workbook scan as counts rather than as thousands of lines.
+
+    A real supplement can flag over a thousand cells, so per-cell detail is
+    reserved for `--all`.
+
+    Args:
+        results: Confirmed findings, in sheet then row order.
+
+    Returns:
+        Report lines. Reconstructed symbols are ranked by frequency.
+    """
+    if not results:
+        return ["No gene-symbol cell in this workbook failed a registry check."]
+
+    verdicts = Counter(result.confirmation for result in results)
+    lines = [f"{len(results)} cells cannot hold a gene symbol", ""]
+    for confirmation in Confirmation:
+        count = verdicts[confirmation]
+        if count:
+            lines.append(f"  {count:5}  {confirmation.value:<14} {count / len(results):6.1%}")
+
+    confirmed = [r for r in results if r.confirmation is Confirmation.CONFIRMED]
+    if confirmed:
+        approved = {r.recovered_symbol: (r.approved_symbol, r.hgnc_id) for r in confirmed}
+        ranked = Counter(r.recovered_symbol for r in confirmed)
+        lines += ["", "reconstructed symbols, confirmed by HGNC:"]
+        for symbol, count in ranked.most_common(8):
+            name, accession = approved[symbol]
+            lines.append(f"  {symbol:<9} x{count:<5} {name} ({accession})")
+
+    lines += ["", "Every line above is a flag for human review. Nothing here asserts fault."]
+    return lines
 
 
 def _check(tokens: list[str]) -> int:
@@ -113,11 +149,12 @@ def _cell_lines(names: list[str]) -> int:
     return 1 if flagged else 0
 
 
-def _scan(path: str) -> int:
+def _scan(path: str, show_all: bool) -> int:
     """Scans a supplementary workbook and confirms each finding against HGNC.
 
     Args:
         path: Path to an `.xlsx` workbook.
+        show_all: Whether to print every flagged cell rather than a summary.
 
     Returns:
         Process exit status: 1 when any cell needs review.
@@ -125,13 +162,15 @@ def _scan(path: str) -> int:
     from integrity.oracles.hgnc import live_oracle
 
     oracle = live_oracle()
-    findings = scan_workbook(path)
-    for finding in findings:
-        print(confirm_finding(finding, oracle).summary)
+    results = [confirm_finding(finding, oracle) for finding in scan_workbook(path)]
 
-    if not findings:
-        print("No gene-symbol cell in this workbook failed a registry check.")
-    return 1 if findings else 0
+    if show_all:
+        for result in results:
+            print(result.summary)
+    else:
+        print("\n".join(summarise_scan(results)))
+
+    return 1 if results else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -154,13 +193,14 @@ def main(argv: list[str] | None = None) -> int:
 
     scan = subcommands.add_parser("scan", help="scan a supplementary .xlsx for corrupted symbols")
     scan.add_argument("workbook")
+    scan.add_argument("--all", action="store_true", help="print every flagged cell")
 
     args = parser.parse_args(argv)
     if args.command == "check":
         return _check(args.tokens)
     if args.command == "cell-line":
         return _cell_lines(args.names)
-    return _scan(args.workbook)
+    return _scan(args.workbook, show_all=args.all)
 
 
 if __name__ == "__main__":
