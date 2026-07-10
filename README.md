@@ -59,16 +59,27 @@ integrity scan TableS1.xlsx
 ```
 
 ```
-1213 cells cannot hold a gene symbol      (1203 typed dates, 10 coerced numbers)
-  1107  confirmed by HGNC                 91.3%
-    96  inconclusive, no reconstruction     7.9%
-    10  unrecoverable                       0.8%
+1213 cells cannot hold a gene symbol
 
-SEPT1 x222 -> SEPTIN1 (HGNC:2879)     MARCH1 x107 -> MARCHF1 (HGNC:26077)
-SEPT2  x55 -> SEPTIN2 (HGNC:7729)     SEP15   x50 -> SELENOF (HGNC:17705)
+   1107  confirmed       91.3%
+     96  inconclusive     7.9%
+     10  unrecoverable    0.8%
+
+reconstructed symbols, confirmed by HGNC:
+  SEPT1     x222   SEPTIN1 (HGNC:2879)
+  MARCH1    x107   MARCHF1 (HGNC:26077)
+  MARCH8    x96    MARCHF8 (HGNC:23356)
+  SEPT2     x55    SEPTIN2 (HGNC:7729)
+  SEPT9     x53    SEPTIN9 (HGNC:7323)
+  SEP15     x50    SELENOF (HGNC:17705)
+  SEPT5     x40    SEPTIN5 (HGNC:9164)
+  SEPT7     x39    SEPTIN7 (HGNC:1717)
+
+Every line above is a flag for human review. Nothing here asserts fault.
 ```
 
 Fifteen seconds, 128 distinct registry lookups, and the file becomes machine-readable.
+Pass `--all` to print every flagged cell.
 
 This is not an accusation, and it should never be presented as one. The paper is *about*
 this failure mode, its authors are the people who raised the alarm, and the column in
@@ -104,7 +115,7 @@ integrity check MARCH1 2-Sep RRID:AB_9999999999 TP53
 ```
 ```
 PASS    MARCH1                 renamed (HGNC:26077, approved as MARCHF1)
-REVIEW  2-Sep                  a date, not a gene symbol. Excel rewrites SEPT2 or SEPTIN2
+REVIEW  2-Sep                  a date, not a gene symbol. Excel rewrites SEPT2 or SEPTIN2 or SEP2
 REVIEW  RRID:AB_9999999999     unregistered at SciCrunch
 PASS    TP53                   approved (HGNC:11998, approved as TP53)
 ```
@@ -114,12 +125,12 @@ PASS    TP53                   approved (HGNC:11998, approved as TP53)
 integrity cell-line SGC-7901 HeLa
 ```
 ```
-REVIEW  SGC-7901   CVCL_0520 Contaminated. Shown to be a HeLa derivative (PubMed=26116706)
-PASS    HeLa       CVCL_0030
+REVIEW  SGC-7901               CVCL_0520 Contaminated. Shown to be a HeLa derivative (PubMed=...)
+PASS    HeLa                   CVCL_0030
 ```
 
 ```bash
-# A supplementary workbook.
+# A supplementary workbook. Add --all to print every flagged cell.
 integrity scan Table_S1.xlsx
 ```
 
@@ -138,11 +149,11 @@ was upregulated. We used antibody RRID:AB_9999999999."*, the harness blocks:
 ```
 Your answer asserts biology that no external registry backs:
   - You stated 'MARCH1' is not a gene, but HGNC records it as MARCHF1 (HGNC:26077).
-  - '2-Sep' is a date, not a gene symbol. Excel rewrites SEPT2 or SEPTIN2 into this value.
+  - '2-Sep' is a date, not a gene symbol. Excel rewrites SEPT2 or SEPTIN2 or SEP2 into this
+    value. Report the recovered symbol instead.
   - RRID:AB_9999999999 does not resolve at SciCrunch.
 
-Verify against the authorities and correct your answer.
-Run: integrity check MARCH1 2-Sep RRID:AB_9999999999
+Verify against the authorities and correct your answer. Run: integrity check MARCH1 2-Sep RRID:AB_9999999999
 ```
 
 The model is not trusted to adjudicate. The registry is. The hook fails open: a turn it
