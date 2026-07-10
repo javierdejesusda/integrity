@@ -14,7 +14,12 @@ from collections import Counter
 from enum import Enum
 
 from integrity.confirm import Confirmation, ConfirmedFinding, confirm_finding
-from integrity.extract.spreadsheet import parse_date_text, recover_symbols, scan_workbook
+from integrity.extract.spreadsheet import (
+    parse_date_text,
+    recover_symbols,
+    scan_workbook,
+    sheets_with_gene_columns,
+)
 from integrity.models import CellLineStatus
 
 
@@ -160,6 +165,10 @@ def _scan(path: str, show_all: bool) -> int:
         Process exit status: 1 when any cell needs review.
     """
     from integrity.oracles.hgnc import live_oracle
+
+    if not sheets_with_gene_columns(path):
+        print("No gene-symbol column was found in this workbook. Nothing was checked.")
+        return 2
 
     oracle = live_oracle()
     results = [confirm_finding(finding, oracle) for finding in scan_workbook(path)]

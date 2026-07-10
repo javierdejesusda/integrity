@@ -12,11 +12,13 @@ import pytest
 from openpyxl import Workbook
 
 from integrity.extract.spreadsheet import (
+    HEADER_SEARCH_ROWS,
     Evidence,
     is_gene_header,
     parse_date_text,
     recover_symbols,
     scan_workbook,
+    sheets_with_gene_columns,
 )
 
 
@@ -167,3 +169,53 @@ def test_scan_ignores_sheets_without_a_gene_column(tmp_path):
     workbook.save(path)
 
     assert scan_workbook(path) == []
+    assert sheets_with_gene_columns(path) == []
+
+
+def _with_preamble(tmp_path, preamble_rows, name="preamble.xlsx"):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "TableS2"
+    for _ in range(preamble_rows):
+        sheet.append(["Supplementary Table S2. Differential expression"])
+    sheet.append(["Gene symbol", "logFC"])
+    sheet.append([datetime.datetime(2026, 9, 2), -0.4])
+    sheet.append(["TP53", 1.1])
+    path = tmp_path / name
+    workbook.save(path)
+    return path
+
+
+def test_scan_finds_a_header_below_preamble_rows(tmp_path):
+    """A supplement titled in row 1 must not scan as clean. That is a silent miss."""
+    findings = scan_workbook(_with_preamble(tmp_path, preamble_rows=2))
+
+    assert [f.coordinate for f in findings] == ["A4"]
+    assert findings[0].candidates[0] == "SEPT2"
+
+
+def test_scan_finds_a_header_at_the_edge_of_the_search_window(tmp_path):
+    findings = scan_workbook(_with_preamble(tmp_path, preamble_rows=HEADER_SEARCH_ROWS - 1))
+
+    assert len(findings) == 1
+
+
+def test_scan_gives_up_beyond_the_search_window(tmp_path):
+    """Bounded search. A header buried past the window is reported as no gene column."""
+    path = _with_preamble(tmp_path, preamble_rows=HEADER_SEARCH_ROWS + 1)
+
+    assert scan_workbook(path) == []
+    assert sheets_with_gene_columns(path) == []
+
+
+def test_sheets_with_gene_columns_distinguishes_clean_from_unscanned(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Genes"
+    sheet.append(["Gene", "logFC"])
+    sheet.append(["TP53", 1.0])
+    path = tmp_path / "clean.xlsx"
+    workbook.save(path)
+
+    assert scan_workbook(path) == []
+    assert sheets_with_gene_columns(path) == ["Genes"], "clean is not the same as unscanned"

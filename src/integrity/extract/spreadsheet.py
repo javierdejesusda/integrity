@@ -49,6 +49,8 @@ _GENE_HEADERS = frozenset(
 
 _GENE_HEADER_PHRASES = ("gene symbol", "gene name")
 
+HEADER_SEARCH_ROWS = 20
+
 _MONTH_ALTERNATION = "|".join(_MONTHS)
 _DAY_FIRST = re.compile(rf"^(\d{{1,2}})[-/ ]({_MONTH_ALTERNATION})$", re.IGNORECASE)
 _MONTH_FIRST = re.compile(rf"^({_MONTH_ALTERNATION})[-/ ](\d{{1,2}})$", re.IGNORECASE)
@@ -183,6 +185,44 @@ def _classify(value: object, is_date: bool) -> tuple[Evidence, tuple[str, ...]] 
     return None
 
 
+def _locate_header(sheet) -> tuple[int, list[int]] | None:
+    """Finds the header row of a sheet and its gene-symbol columns.
+
+    Supplementary tables routinely carry a title and blank lines above the real
+    header, so row one is not assumed. The search is bounded: a header buried
+    below the window is reported as absent rather than hunted for indefinitely.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
+    Returns:
+        A tuple of the header row index and the gene-symbol column indices, or
+        None when no gene-symbol column appears within the search window.
+    """
+    for row in sheet.iter_rows(min_row=1, max_row=HEADER_SEARCH_ROWS):
+        columns = [cell.column for cell in row if is_gene_header(cell.value)]
+        if columns:
+            return row[0].row, columns
+    return None
+
+
+def sheets_with_gene_columns(path: Path | str) -> list[str]:
+    """Names the sheets a scan would actually inspect.
+
+    A workbook whose gene column was never located must not be reported as
+    clean. The caller uses this to tell "nothing failed" apart from "nothing
+    was checked".
+
+    Args:
+        path: Path to an `.xlsx` workbook.
+
+    Returns:
+        Titles of sheets carrying a locatable gene-symbol column.
+    """
+    workbook = load_workbook(path, data_only=True)
+    return [sheet.title for sheet in workbook.worksheets if _locate_header(sheet)]
+
+
 def scan_workbook(path: Path | str) -> list[CorruptionFinding]:
     """Scans every gene-symbol column of a workbook for corrupted cells.
 
@@ -197,12 +237,12 @@ def scan_workbook(path: Path | str) -> list[CorruptionFinding]:
     findings: list[CorruptionFinding] = []
 
     for sheet in workbook.worksheets:
-        header = next(sheet.iter_rows(min_row=1, max_row=1), ())
-        gene_columns = [cell.column for cell in header if is_gene_header(cell.value)]
-        if not gene_columns:
+        located = _locate_header(sheet)
+        if located is None:
             continue
+        header_row, gene_columns = located
 
-        for row in sheet.iter_rows(min_row=2):
+        for row in sheet.iter_rows(min_row=header_row + 1):
             for cell in row:
                 if cell.column not in gene_columns:
                     continue
