@@ -1,0 +1,165 @@
+"""Command line interface for registry-backed entity checks.
+
+`integrity check` is the command the Stop hook tells a blocked agent to run, so
+it accepts the same token shapes the hook reports: gene symbols, Excel-corrupted
+date tokens, and RRIDs, mixed freely.
+
+Findings are printed as REVIEW, never as ERROR. The tool reports what a registry
+does or does not know. A human decides what that means.
+"""
+
+import argparse
+import sys
+from enum import Enum
+
+from integrity.confirm import confirm_finding
+from integrity.extract.spreadsheet import parse_date_text, recover_symbols, scan_workbook
+from integrity.models import CellLineStatus
+
+
+class Route(Enum):
+    """Which authority owns a token."""
+
+    GENE = "gene"
+    RRID = "rrid"
+
+
+def route(token: str) -> Route:
+    """Chooses the authority for a token.
+
+    Args:
+        token: A token as printed by the Stop hook or typed by a user.
+
+    Returns:
+        The route to the owning registry.
+    """
+    return Route.RRID if token.strip().lower().startswith("rrid:") else Route.GENE
+
+
+def format_line(token: str, ok: bool, detail: str) -> str:
+    """Renders one verdict line.
+
+    Args:
+        token: The token checked.
+        ok: Whether the registry recognised it.
+        detail: The registry's answer, quoted rather than interpreted.
+
+    Returns:
+        A line beginning with PASS or REVIEW. Never with ERROR: the tool has no
+        standing to call a scientist's work wrong.
+    """
+    return f"{'PASS  ' if ok else 'REVIEW'}  {token:<22} {detail}"
+
+
+def _check(tokens: list[str]) -> int:
+    """Resolves each token against its authority.
+
+    Args:
+        tokens: Gene symbols, date tokens, or RRIDs.
+
+    Returns:
+        Process exit status: 1 when any token needs review.
+    """
+    from integrity.oracles.hgnc import live_oracle
+    from integrity.oracles.scicrunch import live_scicrunch
+
+    genes = live_oracle()
+    rrids = live_scicrunch()
+    flagged = 0
+
+    for token in tokens:
+        if route(token) is Route.RRID:
+            verdict = rrids.resolve(token)
+            ok = verdict.status.value == "registered"
+            detail = f"{verdict.status.value} at SciCrunch"
+        elif date := parse_date_text(token):
+            ok = False
+            detail = f"a date, not a gene symbol. Excel rewrites {' or '.join(recover_symbols(*date))}"
+        else:
+            verdict = genes.resolve(token)
+            ok = verdict.is_valid
+            detail = (
+                f"{verdict.status.value} ({verdict.hgnc_id}, approved as {verdict.resolved_symbol})"
+                if ok
+                else verdict.note or "not recognised by HGNC"
+            )
+        flagged += not ok
+        print(format_line(token, ok, detail))
+
+    return 1 if flagged else 0
+
+
+def _cell_lines(names: list[str]) -> int:
+    """Resolves cell-line names against Cellosaurus.
+
+    Args:
+        names: Cell-line names as written in a manuscript.
+
+    Returns:
+        Process exit status: 1 when any line is recorded as problematic.
+    """
+    from integrity.oracles.cellosaurus import live_cellosaurus
+
+    oracle = live_cellosaurus()
+    flagged = 0
+    for name in names:
+        verdict = oracle.resolve(name)
+        ok = verdict.status is CellLineStatus.OK
+        detail = f"{verdict.accession or 'unknown'} {verdict.note}".strip()
+        flagged += not ok
+        print(format_line(name, ok, detail))
+    return 1 if flagged else 0
+
+
+def _scan(path: str) -> int:
+    """Scans a supplementary workbook and confirms each finding against HGNC.
+
+    Args:
+        path: Path to an `.xlsx` workbook.
+
+    Returns:
+        Process exit status: 1 when any cell needs review.
+    """
+    from integrity.oracles.hgnc import live_oracle
+
+    oracle = live_oracle()
+    findings = scan_workbook(path)
+    for finding in findings:
+        print(confirm_finding(finding, oracle).summary)
+
+    if not findings:
+        print("No gene-symbol cell in this workbook failed a registry check.")
+    return 1 if findings else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parses arguments and dispatches to a subcommand.
+
+    Args:
+        argv: Argument vector, defaulting to `sys.argv[1:]`.
+
+    Returns:
+        Process exit status.
+    """
+    parser = argparse.ArgumentParser(prog="integrity", description=__doc__.splitlines()[0])
+    subcommands = parser.add_subparsers(dest="command", required=True)
+
+    check = subcommands.add_parser("check", help="resolve gene symbols and RRIDs")
+    check.add_argument("tokens", nargs="+")
+
+    cells = subcommands.add_parser("cell-line", help="resolve cell-line names against Cellosaurus")
+    cells.add_argument("names", nargs="+")
+
+    scan = subcommands.add_parser("scan", help="scan a supplementary .xlsx for corrupted symbols")
+    scan.add_argument("workbook")
+
+    args = parser.parse_args(argv)
+    if args.command == "check":
+        return _check(args.tokens)
+    if args.command == "cell-line":
+        return _cell_lines(args.names)
+    return _scan(args.workbook)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

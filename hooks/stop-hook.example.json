@@ -1,0 +1,21 @@
+{
+  "_comment": [
+    "Add this to your Claude Code settings.json to refuse turns that assert",
+    "biology no external registry backs. Requires `pip install -e .` in this repo.",
+    "The hook fails open: if it cannot evaluate a turn, the turn proceeds."
+  ],
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -m integrity.hook",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
