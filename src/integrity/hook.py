@@ -37,10 +37,37 @@ _RRID = re.compile(r"RRID:\s*([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)")
 
 _NOT_SYMBOLS = frozenset(
     {
-        "DNA", "RNA", "MRNA", "CDNA", "PCR", "QPCR", "RT", "WT", "KO", "KD",
-        "SIRNA", "SHRNA", "CRISPR", "GFP", "RFP", "YFP", "ELISA", "FACS",
-        "ATCC", "NCBI", "HGNC", "ICLAC", "RRID", "CVCL", "PDF", "CSV", "XLSX",
-        "ID", "IDS", "USA", "OK",
+        "DNA",
+        "RNA",
+        "MRNA",
+        "CDNA",
+        "PCR",
+        "QPCR",
+        "RT",
+        "WT",
+        "KO",
+        "KD",
+        "SIRNA",
+        "SHRNA",
+        "CRISPR",
+        "GFP",
+        "RFP",
+        "YFP",
+        "ELISA",
+        "FACS",
+        "ATCC",
+        "NCBI",
+        "HGNC",
+        "ICLAC",
+        "RRID",
+        "CVCL",
+        "PDF",
+        "CSV",
+        "XLSX",
+        "ID",
+        "IDS",
+        "USA",
+        "OK",
     }
 )
 
@@ -178,7 +205,9 @@ def _review_symbol(assertion: Assertion, resolve_symbol: ResolveSymbol) -> HookF
     return None
 
 
-def review(text: str, resolve_symbol: ResolveSymbol, resolve_rrid: ResolveRrid) -> list[HookFinding]:
+def review(
+    text: str, resolve_symbol: ResolveSymbol, resolve_rrid: ResolveRrid
+) -> list[HookFinding]:
     """Resolves every entity claim in a message against its registry.
 
     Args:
@@ -262,7 +291,9 @@ def _final_assistant_text(transcript_path: str) -> str:
         if event.get("type") != "assistant":
             continue
         content = event.get("message", {}).get("content", [])
-        blocks = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        blocks = [
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+        ]
         if any(blocks):
             return "\n".join(blocks)
     return ""

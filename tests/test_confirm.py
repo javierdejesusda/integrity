@@ -83,7 +83,9 @@ def test_date_that_maps_to_no_real_gene_is_inconclusive_not_corruption():
 
 
 def test_numeric_coercion_is_reported_as_unrecoverable_never_guessed():
-    result = confirm_finding(_finding(Evidence.NUMERIC_COERCION, (), raw="2.310009e+19"), _oracle({}))
+    result = confirm_finding(
+        _finding(Evidence.NUMERIC_COERCION, (), raw="2.310009e+19"), _oracle({})
+    )
 
     assert result.confirmation is Confirmation.UNRECOVERABLE
     assert result.recovered_symbol is None

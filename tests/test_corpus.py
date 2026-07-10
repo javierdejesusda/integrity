@@ -99,7 +99,9 @@ def test_scan_corpus_measures_prevalence_and_sums_real_cost():
     }
     cells, rrids = _oracles()
 
-    report = scan_corpus(papers, run=lambda paper: outputs[paper.paper_id], cells=cells, rrids=rrids)
+    report = scan_corpus(
+        papers, run=lambda paper: outputs[paper.paper_id], cells=cells, rrids=rrids
+    )
 
     assert report.papers == 3
     assert report.papers_with_problematic_line == 2

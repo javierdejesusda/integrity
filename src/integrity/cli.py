@@ -74,7 +74,9 @@ def _check(tokens: list[str]) -> int:
             detail = f"{verdict.status.value} at SciCrunch"
         elif date := parse_date_text(token):
             ok = False
-            detail = f"a date, not a gene symbol. Excel rewrites {' or '.join(recover_symbols(*date))}"
+            detail = (
+                f"a date, not a gene symbol. Excel rewrites {' or '.join(recover_symbols(*date))}"
+            )
         else:
             verdict = genes.resolve(token)
             ok = verdict.is_valid
