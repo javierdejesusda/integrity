@@ -23,7 +23,7 @@ from enum import Enum
 from typing import Any
 
 from integrity.extract.spreadsheet import parse_date_text, recover_symbols
-from integrity.models import RridStatus, RridVerdict, SymbolVerdict
+from integrity.models import RridStatus, RridVerdict, SymbolStatus, SymbolVerdict
 
 _TOKEN = r"[A-Za-z0-9][A-Za-z0-9\-]{1,14}"
 
@@ -33,7 +33,7 @@ _GENE_COPULA = re.compile(
     rf"\b({_TOKEN})\s+is\s+(not\s+)?(?:an?\s+)?(?:valid\s+|real\s+|human\s+|approved\s+)*gene\b",
     re.IGNORECASE,
 )
-_RRID = re.compile(r"RRID:\s*([A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?)")
+_RRID = re.compile(r"RRID:\s*([A-Za-z0-9_](?:[A-Za-z0-9_.:\-]*[A-Za-z0-9_])?)")
 
 _NOT_SYMBOLS = frozenset(
     {
@@ -81,6 +81,8 @@ class FindingKind(Enum):
     CONTRADICTED = "contradicted"
     CORRUPTED_TOKEN = "corrupted_token"
     UNVERIFIED_SYMBOL = "unverified_symbol"
+    AMBIGUOUS_SYMBOL = "ambiguous_symbol"
+    UNAVAILABLE_SYMBOL = "unavailable_symbol"
     UNREGISTERED_RRID = "unregistered_rrid"
     MALFORMED_RRID = "malformed_rrid"
 
@@ -175,11 +177,50 @@ def find_rrids(text: str) -> list[str]:
 
 
 def _review_symbol(assertion: Assertion, resolve_symbol: ResolveSymbol) -> HookFinding | None:
-    """Checks one gene-symbol assertion against the naming authority."""
-    if parse_date_text(assertion.token):
-        if not assertion.claimed_valid:
+    """Checks one gene-symbol assertion against the naming authority.
+
+    The registry is consulted on the literal token before any date reasoning.
+    `Oct-4` parses as the fourth of October and is simultaneously the HGNC alias
+    of POU5F1, so a tool that reads the shape first denies a gene it can name.
+    Corruption is reported only for a token the registry does not recognise. A
+    token HGNC knows as several genes is reported as ambiguous, not unrecognised;
+    a token HGNC never answered for is reported as unverified, not disowned.
+    """
+    verdict = resolve_symbol(assertion.token)
+    if verdict.is_valid:
+        if assertion.claimed_valid:
             return None
-        candidates = " or ".join(recover_symbols(*parse_date_text(assertion.token)))
+        return HookFinding(
+            kind=FindingKind.CONTRADICTED,
+            token=assertion.token,
+            message=(
+                f"You stated {assertion.token!r} is not a gene, but HGNC records it as "
+                f"{verdict.resolved_symbol} ({verdict.hgnc_id})."
+            ),
+        )
+
+    if not assertion.claimed_valid:
+        return None
+
+    if verdict.status is SymbolStatus.UNAVAILABLE:
+        return HookFinding(
+            kind=FindingKind.UNAVAILABLE_SYMBOL,
+            token=assertion.token,
+            message=(
+                f"HGNC could not be reached, so {assertion.token!r} was not verified: "
+                f"{verdict.note}"
+            ),
+        )
+
+    if verdict.status is SymbolStatus.AMBIGUOUS:
+        return HookFinding(
+            kind=FindingKind.AMBIGUOUS_SYMBOL,
+            token=assertion.token,
+            message=f"{verdict.note}. Name the specific gene you mean.",
+        )
+
+    if parsed := parse_date_text(assertion.token):
+        candidates = " or ".join(recover_symbols(*parsed))
         return HookFinding(
             kind=FindingKind.CORRUPTED_TOKEN,
             token=assertion.token,
@@ -189,23 +230,11 @@ def _review_symbol(assertion: Assertion, resolve_symbol: ResolveSymbol) -> HookF
             ),
         )
 
-    verdict = resolve_symbol(assertion.token)
-    if assertion.claimed_valid and not verdict.is_valid:
-        return HookFinding(
-            kind=FindingKind.UNVERIFIED_SYMBOL,
-            token=assertion.token,
-            message=f"HGNC does not recognise {assertion.token!r} as a human gene symbol.",
-        )
-    if not assertion.claimed_valid and verdict.is_valid:
-        return HookFinding(
-            kind=FindingKind.CONTRADICTED,
-            token=assertion.token,
-            message=(
-                f"You stated {assertion.token!r} is not a gene, but HGNC records it as "
-                f"{verdict.resolved_symbol} ({verdict.hgnc_id})."
-            ),
-        )
-    return None
+    return HookFinding(
+        kind=FindingKind.UNVERIFIED_SYMBOL,
+        token=assertion.token,
+        message=f"HGNC does not recognise {assertion.token!r} as a human gene symbol.",
+    )
 
 
 def review(

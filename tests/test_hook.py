@@ -24,7 +24,9 @@ from integrity.models import RridStatus, RridVerdict, SymbolStatus, SymbolVerdic
 _KNOWN = {
     "TP53": SymbolVerdict("TP53", SymbolStatus.APPROVED, "TP53", "HGNC:11998"),
     "MARCH1": SymbolVerdict("MARCH1", SymbolStatus.RENAMED, "MARCHF1", "HGNC:26077"),
+    "MARC1": SymbolVerdict("MARC1", SymbolStatus.RENAMED, "MTARC1", "HGNC:26189"),
     "SEPT2": SymbolVerdict("SEPT2", SymbolStatus.RENAMED, "SEPTIN2", "HGNC:7729"),
+    "Oct-4": SymbolVerdict("Oct-4", SymbolStatus.ALIAS, "POU5F1", "HGNC:9221"),
 }
 
 
@@ -115,6 +117,11 @@ def test_find_rrids_does_not_swallow_trailing_punctuation(text):
     assert find_rrids(text) == ["RRID:AB_2313772"]
 
 
+def test_find_rrids_keeps_the_colon_in_a_mouse_strain_identifier():
+    """`RRID:MGI:3810462` once truncated to `RRID:MGI`, and a real citation read fabricated."""
+    assert find_rrids("Strain RRID:MGI:3810462 was obtained.") == ["RRID:MGI:3810462"]
+
+
 def test_a_registered_rrid_produces_no_finding_at_the_end_of_a_sentence():
     resolve_symbol, resolve_rrid, _ = _resolvers()
 
@@ -138,7 +145,25 @@ def test_naming_an_excel_corrupted_token_as_a_gene_is_blocked():
 
     assert [f.kind for f in findings] == [FindingKind.CORRUPTED_TOKEN]
     assert "SEPT2" in findings[0].message
-    assert calls["symbols"] == [], "a date token is corruption on its face; do not ask HGNC"
+    assert calls["symbols"] == ["2-Sep"], "corruption is a registry verdict, not a guess"
+
+
+def test_a_date_shaped_token_the_registry_recognises_is_not_called_corruption():
+    """`Oct-4` parses as a date and is also the HGNC alias of POU5F1. Ask before accusing."""
+    resolve_symbol, resolve_rrid, calls = _resolvers()
+
+    findings = review("The gene Oct-4 was upregulated.", resolve_symbol, resolve_rrid)
+
+    assert findings == []
+    assert calls["symbols"] == ["Oct-4"]
+
+
+@pytest.mark.parametrize("symbol", ["SEPT2", "MARCH1", "MARC1"])
+def test_a_renamed_family_symbol_is_never_flagged(symbol):
+    """These read like month tokens but are real genes. Flagging them is the worst failure."""
+    resolve_symbol, resolve_rrid, _ = _resolvers()
+
+    assert review(f"The gene {symbol} was upregulated.", resolve_symbol, resolve_rrid) == []
 
 
 def test_asserting_an_unknown_symbol_is_blocked():
@@ -147,6 +172,47 @@ def test_asserting_an_unknown_symbol_is_blocked():
     findings = review("The gene ZZZ9 drives the phenotype.", resolve_symbol, resolve_rrid)
 
     assert [f.kind for f in findings] == [FindingKind.UNVERIFIED_SYMBOL]
+
+
+def test_an_ambiguous_symbol_names_the_genes_rather_than_denying_it():
+    """HGNC recognises the token at several genes. Reporting it as unrecognised is false."""
+
+    def resolve_symbol(symbol):
+        return SymbolVerdict(
+            symbol,
+            SymbolStatus.AMBIGUOUS,
+            note=f"{symbol} matches several genes as alias_symbol: GENEA, GENEB",
+        )
+
+    def resolve_rrid(identifier):
+        return RridVerdict(identifier, RridStatus.MALFORMED)
+
+    findings = review("The gene ABC1 was upregulated.", resolve_symbol, resolve_rrid)
+
+    assert [f.kind for f in findings] == [FindingKind.AMBIGUOUS_SYMBOL]
+    assert "GENEA" in findings[0].message and "GENEB" in findings[0].message
+    assert "does not recognise" not in findings[0].message.lower()
+
+
+def test_an_unreachable_registry_is_not_reported_as_unrecognised():
+    """UNAVAILABLE means HGNC never answered. It has disowned nothing."""
+
+    def resolve_symbol(symbol):
+        return SymbolVerdict(
+            symbol,
+            SymbolStatus.UNAVAILABLE,
+            note="HGNC was unavailable: the registry answered 429 after 3 attempts",
+        )
+
+    def resolve_rrid(identifier):
+        return RridVerdict(identifier, RridStatus.MALFORMED)
+
+    findings = review("The gene ABC1 was upregulated.", resolve_symbol, resolve_rrid)
+
+    assert [f.kind for f in findings] == [FindingKind.UNAVAILABLE_SYMBOL]
+    assert "does not recognise" not in findings[0].message.lower()
+    message = findings[0].message.lower()
+    assert "unavailable" in message or "not verified" in message or "could not be reached" in message
 
 
 def test_a_registry_backed_claim_produces_no_finding():

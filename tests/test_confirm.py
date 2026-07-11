@@ -7,7 +7,7 @@ human gene. The tool never reasons its way to that conclusion, it asks HGNC.
 
 import pytest
 
-from integrity.confirm import Confirmation, confirm_finding
+from integrity.confirm import Confirmation, InconclusiveReason, confirm_finding
 from integrity.extract.spreadsheet import CorruptionFinding, Evidence
 from integrity.models import SymbolStatus, SymbolVerdict
 
@@ -135,6 +135,127 @@ def test_ambiguous_candidate_does_not_confirm():
 def test_no_confirmation_ever_asserts_author_error(confirmation):
     assert "error" not in confirmation.value
     assert "fraud" not in confirmation.value
+
+
+def _unavailable(symbol):
+    return SymbolVerdict(
+        query=symbol,
+        status=SymbolStatus.UNAVAILABLE,
+        note="HGNC was unavailable: the registry answered 429 after 3 attempts",
+    )
+
+
+def test_an_unreachable_registry_leaves_the_cell_flagged_and_inconclusive():
+    """The registry was not consulted. The symbol was not disproved, nor cleared."""
+    oracle = _oracle({"SEPT2": _unavailable("SEPT2")})
+
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("SEPT2",)), oracle)
+
+    assert result.confirmation is Confirmation.INCONCLUSIVE
+    assert result.reason is InconclusiveReason.REGISTRY_UNAVAILABLE
+    assert result.recovered_symbol is None
+    assert "flag for human review" in result.summary.lower()
+
+
+def test_an_answered_registry_that_matches_nothing_is_a_different_state():
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("JUL25",)), _oracle({}))
+
+    assert result.confirmation is Confirmation.INCONCLUSIVE
+    assert result.reason is InconclusiveReason.NO_REGISTRY_MATCH
+
+
+def test_the_two_inconclusive_reasons_do_not_read_identically():
+    """`no gene found` and `never asked` are different epistemic states."""
+    answered = confirm_finding(_finding(Evidence.DATE_CELL, ("JUL25",)), _oracle({}))
+    unreachable = confirm_finding(
+        _finding(Evidence.DATE_CELL, ("SEPT2",)), _oracle({"SEPT2": _unavailable("SEPT2")})
+    )
+
+    assert answered.confirmation is unreachable.confirmation
+    assert answered.reason is not unreachable.reason
+    assert answered.summary != unreachable.summary
+    assert "not verified" in unreachable.summary.lower()
+    assert "not verified" not in answered.summary.lower()
+
+
+def test_an_unreachable_registry_never_reports_a_reconstruction_as_absent():
+    """`no registry-backed reconstruction was found` claims an answer nobody received."""
+    oracle = _oracle({"SEPT2": _unavailable("SEPT2")})
+
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("SEPT2",)), oracle)
+
+    assert "no registry-backed reconstruction was found" not in result.summary
+
+
+def test_a_confirmed_candidate_still_confirms_when_another_was_unreachable():
+    """Positive registry evidence is earned. One silent tier does not withdraw it."""
+    oracle = _oracle(
+        {
+            "MARCH1": _unavailable("MARCH1"),
+            "MARC1": SymbolVerdict("MARC1", SymbolStatus.RENAMED, "MTARC1", "HGNC:26189"),
+        }
+    )
+
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("MARCH1", "MARC1")), oracle)
+
+    assert result.confirmation is Confirmation.CONFIRMED
+    assert result.recovered_symbol == "MARC1"
+
+
+def test_a_numeric_coercion_never_consults_an_unreachable_registry():
+    calls = []
+
+    class _Counting:
+        def resolve(self, symbol):
+            calls.append(symbol)
+            return _unavailable(symbol)
+
+    result = confirm_finding(_finding(Evidence.NUMERIC_COERCION, (), raw="2.31e+19"), _Counting())
+
+    assert result.confirmation is Confirmation.UNRECOVERABLE
+    assert result.reason is None
+    assert calls == []
+
+
+def _sept2_oracle():
+    return _oracle(
+        {
+            "SEPT2": SymbolVerdict(
+                query="SEPT2",
+                status=SymbolStatus.RENAMED,
+                resolved_symbol="SEPTIN2",
+                hgnc_id="HGNC:7729",
+            )
+        }
+    )
+
+
+def test_a_typed_date_cell_earns_proof_grade_language():
+    """The stored type is the proof. Only this tier may speak in absolutes."""
+    result = confirm_finding(_finding(Evidence.DATE_CELL, ("SEPT2",)), _sept2_oracle())
+
+    assert "cannot be a gene symbol" in result.summary
+    assert "typed date cell" in result.summary
+
+
+def test_date_shaped_text_never_claims_proof_it_does_not_have():
+    """`2-Sep` as text is a resemblance, not a stored type. It survives CSV export."""
+    result = confirm_finding(_finding(Evidence.DATE_TEXT, ("SEPT2",), raw="2-Sep"), _sept2_oracle())
+
+    assert "cannot be a gene symbol" not in result.summary
+    assert "reads as a date" in result.summary
+    assert "flag for human review" in result.summary.lower()
+
+
+def test_the_two_date_tiers_do_not_read_identically():
+    """They reached the reviewing human with identical confidence. The weaker is not the stronger."""
+    oracle = _sept2_oracle()
+
+    typed = confirm_finding(_finding(Evidence.DATE_CELL, ("SEPT2",)), oracle)
+    text = confirm_finding(_finding(Evidence.DATE_TEXT, ("SEPT2",)), oracle)
+
+    assert typed.confirmation is text.confirmation
+    assert typed.summary != text.summary
 
 
 def test_confirmed_result_carries_review_language_not_accusation():

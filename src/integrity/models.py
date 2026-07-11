@@ -8,6 +8,14 @@ from dataclasses import dataclass
 from enum import Enum
 
 
+class RegistryUnavailableError(Exception):
+    """A naming authority could not be reached, or refused to answer.
+
+    Distinct from a registry that answered and did not recognise a token. The
+    first leaves a token unchecked, the second is a result.
+    """
+
+
 class SymbolStatus(Enum):
     """How an authoritative registry recognises a submitted gene symbol."""
 
@@ -16,6 +24,7 @@ class SymbolStatus(Enum):
     ALIAS = "alias"
     AMBIGUOUS = "ambiguous"
     UNKNOWN = "unknown"
+    UNAVAILABLE = "unavailable"
 
 
 _VALID_STATUSES = frozenset({SymbolStatus.APPROVED, SymbolStatus.RENAMED, SymbolStatus.ALIAS})
@@ -30,7 +39,7 @@ class SymbolVerdict:
         status: Which tier of the registry recognised the token, if any.
         resolved_symbol: The current approved symbol, when resolution succeeded.
         hgnc_id: The stable HGNC accession of the resolved gene.
-        note: Human-readable detail, used to explain ambiguity.
+        note: Human-readable detail, used to explain ambiguity or unavailability.
     """
 
     query: str

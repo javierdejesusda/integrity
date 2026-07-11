@@ -11,13 +11,15 @@ the live API:
    other order resolves it to the wrong gene.
 """
 
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from integrity.models import SymbolStatus, SymbolVerdict
+from integrity.models import RegistryUnavailableError, SymbolStatus, SymbolVerdict
+from integrity.oracles.transport import SleepFn, with_retry
 
 HGNC_BASE_URL = "https://rest.genenames.org"
 
@@ -54,8 +56,10 @@ class HgncOracle:
             symbol: A candidate gene symbol taken verbatim from a document.
 
         Returns:
-            A verdict naming the tier that recognised the token, or UNKNOWN when
-            no tier did. Never raises on an unrecognised token.
+            A verdict naming the tier that recognised the token, UNKNOWN when no
+            tier did, or UNAVAILABLE when the registry never answered. Never
+            raises: an unreachable registry is a result the caller must see, not
+            an error that ends a scan of a thousand cells.
         """
         query = symbol.strip()
         if not query:
@@ -68,10 +72,21 @@ class HgncOracle:
         return verdict
 
     def _resolve_uncached(self, query: str) -> SymbolVerdict:
-        """Walks the HGNC tiers for a symbol that is not yet cached."""
+        """Walks the HGNC tiers for a symbol that is not yet cached.
+
+        A tier that never answered cannot be ruled out, so the walk stops there.
+        Continuing would let the later tiers' silence read as a negative answer.
+        """
         escaped = quote(query, safe="")
         for tier, status in HGNC_TIERS:
-            docs = self._fetch(f"fetch/{tier}/{escaped}")["response"]["docs"]
+            try:
+                docs = self._fetch(f"fetch/{tier}/{escaped}")["response"]["docs"]
+            except RegistryUnavailableError as error:
+                return SymbolVerdict(
+                    query=query,
+                    status=SymbolStatus.UNAVAILABLE,
+                    note=f"HGNC was unavailable: {error}",
+                )
             if not docs:
                 continue
             if len(docs) > 1:
@@ -91,11 +106,34 @@ class HgncOracle:
         return SymbolVerdict(query=query, status=SymbolStatus.UNKNOWN)
 
 
-def live_oracle(timeout: float = 10.0) -> HgncOracle:
+def _json_fetcher(client: httpx.Client, sleep: SleepFn) -> FetchFn:
+    """Builds a fetch callable that retries transient registry failures.
+
+    Args:
+        client: The HTTP client to issue requests through.
+        sleep: Blocking sleep used between retries, injectable for tests.
+
+    Returns:
+        A callable taking an HGNC path and returning the parsed JSON body.
+    """
+
+    def fetch(path: str) -> dict[str, Any]:
+        def call() -> dict[str, Any]:
+            response = client.get(f"/{path}")
+            response.raise_for_status()
+            return response.json()
+
+        return with_retry(call, sleep=sleep)
+
+    return fetch
+
+
+def live_oracle(timeout: float = 10.0, sleep: SleepFn = time.sleep) -> HgncOracle:
     """Builds an oracle bound to the public HGNC REST service.
 
     Args:
         timeout: Per-request timeout in seconds.
+        sleep: Blocking sleep used between retries.
 
     Returns:
         An `HgncOracle` issuing real HTTP requests.
@@ -105,10 +143,4 @@ def live_oracle(timeout: float = 10.0) -> HgncOracle:
         headers={"Accept": "application/json"},
         timeout=timeout,
     )
-
-    def fetch(path: str) -> dict[str, Any]:
-        response = client.get(f"/{path}")
-        response.raise_for_status()
-        return response.json()
-
-    return HgncOracle(fetch=fetch)
+    return HgncOracle(fetch=_json_fetcher(client, sleep))

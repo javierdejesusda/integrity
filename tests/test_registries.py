@@ -7,11 +7,20 @@ signal lives in `comment-list` under the category `Problematic cell line`, so a
 tool that reads a `problematic` field silently passes every contaminated line.
 """
 
+import httpx
 import pytest
 
-from integrity.models import CellLineStatus, RridStatus
-from integrity.oracles.cellosaurus import CellosaurusOracle
-from integrity.oracles.scicrunch import ScicrunchOracle
+from integrity.models import CellLineStatus, RegistryUnavailableError, RridStatus
+from integrity.oracles.cellosaurus import (
+    CELLOSAURUS_BASE_URL,
+    CellosaurusOracle,
+    _json_getter,
+)
+from integrity.oracles.scicrunch import (
+    SCICRUNCH_RESOLVER_URL,
+    ScicrunchOracle,
+    _resolver_getter,
+)
 
 
 def _cell_line(accession, name, comments=()):
@@ -152,6 +161,56 @@ def test_malformed_rrid_is_rejected_before_the_network(malformed):
 
     assert oracle.resolve(malformed).status is RridStatus.MALFORMED
     assert seen == []
+
+
+def test_a_colon_separated_mouse_strain_rrid_reaches_the_network():
+    """`RRID:MGI:3810462` uses a colon, not an underscore. Rejecting it fabricates a real citation."""
+    oracle, seen = _scicrunch({"MGI:3810462": 1})
+
+    verdict = oracle.resolve("RRID:MGI:3810462")
+
+    assert verdict.status is RridStatus.REGISTERED
+    assert verdict.rrid == "MGI:3810462"
+    assert seen == ["MGI:3810462"], "the RRID: prefix is stripped and the colon id is kept"
+
+
+def test_scicrunch_degrades_a_persistent_failure_to_a_typed_error():
+    """A SciCrunch outage must raise RegistryUnavailableError, not a raw httpx error, so the
+    CLI can report exit 3 (results incomplete) instead of crashing to exit 1 (cells flagged)."""
+
+    def handler(request):
+        return httpx.Response(500)
+
+    client = httpx.Client(base_url=SCICRUNCH_RESOLVER_URL, transport=httpx.MockTransport(handler))
+    oracle = ScicrunchOracle(get=_resolver_getter(client, sleep=lambda _: None))
+
+    with pytest.raises(RegistryUnavailableError):
+        oracle.resolve("RRID:AB_2313772")
+
+
+def test_scicrunch_passes_a_404_through_as_an_answer_not_an_outage():
+    """404 carries a well-formed zero-hits body: unregistered, not unreachable. It must not retry."""
+
+    def handler(request):
+        return httpx.Response(404, json={"hits": {"total": 0}})
+
+    client = httpx.Client(base_url=SCICRUNCH_RESOLVER_URL, transport=httpx.MockTransport(handler))
+    oracle = ScicrunchOracle(get=_resolver_getter(client, sleep=lambda _: None))
+
+    assert oracle.resolve("RRID:AB_9999999999").status is RridStatus.UNREGISTERED
+
+
+def test_cellosaurus_degrades_a_persistent_failure_to_a_typed_error():
+    """A Cellosaurus outage must raise RegistryUnavailableError so `cell-line` reports exit 3."""
+
+    def handler(request):
+        return httpx.Response(503)
+
+    client = httpx.Client(base_url=CELLOSAURUS_BASE_URL, transport=httpx.MockTransport(handler))
+    oracle = CellosaurusOracle(get=_json_getter(client, sleep=lambda _: None))
+
+    with pytest.raises(RegistryUnavailableError):
+        oracle.resolve("HeLa")
 
 
 @pytest.mark.network

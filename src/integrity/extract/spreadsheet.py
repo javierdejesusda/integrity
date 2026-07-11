@@ -49,6 +49,14 @@ _GENE_HEADERS = frozenset(
 
 _GENE_HEADER_PHRASES = ("gene symbol", "gene name")
 
+_CAPTION_OPENING = re.compile(
+    r"^\s*(table|figure|fig\.?|supplementary|additional\s+file)\b", re.IGNORECASE
+)
+
+_MAX_HEADER_CHARACTERS = 60
+
+_MIN_HEADER_CELLS = 2
+
 HEADER_SEARCH_ROWS = 20
 
 _MONTH_ALTERNATION = "|".join(_MONTHS)
@@ -84,11 +92,38 @@ class CorruptionFinding:
     candidates: tuple[str, ...]
 
 
+def _is_caption(header: str) -> bool:
+    """Reports whether a header cell reads as a table caption rather than a column label.
+
+    Supplementary tables title themselves in row one, and those titles routinely
+    name genes: `Table S3. Differentially expressed gene names`. Accepting one as
+    a header adopts the title's column as the gene column, and the real column is
+    then never inspected.
+
+    A caption announces itself: it opens with `Table`, `Figure` or `Additional
+    file`, it runs on into a second sentence, or it is longer than any column
+    label. Word count is not a signal, because the reference workbook heads its
+    gene column `Example Gene Name Conversion`.
+
+    Args:
+        header: The header cell value as written.
+
+    Returns:
+        True when the value is shaped like a caption.
+    """
+    if _CAPTION_OPENING.match(header):
+        return True
+    if ". " in header:
+        return True
+    return len(header) > _MAX_HEADER_CHARACTERS
+
+
 def is_gene_header(header: object) -> bool:
     """Reports whether a header names a column of gene symbols.
 
     Real supplements rarely name the column exactly `Gene`, so a header that
-    merely contains `gene symbol` or `gene name` also qualifies.
+    merely contains `gene symbol` or `gene name` also qualifies, provided it
+    still reads as a column label rather than as a caption.
 
     Columns of numeric gene identifiers, such as Entrez `gene_id`, are excluded
     on purpose: a bare integer there is expected, not evidence of coercion.
@@ -104,6 +139,8 @@ def is_gene_header(header: object) -> bool:
     normalised = re.sub(r"[^a-z0-9]+", " ", header.lower()).strip()
     if normalised in _GENE_HEADERS:
         return True
+    if _is_caption(header):
+        return False
     return any(phrase in normalised for phrase in _GENE_HEADER_PHRASES)
 
 
@@ -185,8 +222,31 @@ def _classify(value: object, is_date: bool) -> tuple[Evidence, tuple[str, ...]] 
     return None
 
 
-def _locate_header(sheet) -> tuple[int, list[int]] | None:
-    """Finds the header row of a sheet and its gene-symbol columns.
+def _populated(row) -> list:
+    """Returns the cells of a row that carry a non-blank value."""
+    return [cell for cell in row if cell.value is not None and str(cell.value).strip()]
+
+
+def _minimum_header_cells(sheet) -> int:
+    """Returns how many labels a row must carry to be read as a header.
+
+    A header labels the columns it sits above, so on an ordinary sheet a lone
+    cell is a caption. A sheet holding one column is the exception: its header
+    has a single column to name, and demanding two labels would report a real
+    gene list as never checked.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
+    Returns:
+        The minimum number of labels a candidate header row must hold.
+    """
+    columns = {cell.column for row in sheet.iter_rows() for cell in _populated(row)}
+    return 1 if len(columns) == 1 else _MIN_HEADER_CELLS
+
+
+def _candidate_header_rows(sheet):
+    """Yields the rows of the search window that are shaped like a header row.
 
     Supplementary tables routinely carry a title and blank lines above the real
     header, so row one is not assumed. The search is bounded: a header buried
@@ -195,52 +255,134 @@ def _locate_header(sheet) -> tuple[int, list[int]] | None:
     Args:
         sheet: An openpyxl worksheet.
 
+    Yields:
+        A `(row index, labels)` pair for each row carrying enough labels.
+    """
+    minimum = _minimum_header_cells(sheet)
+    for row in sheet.iter_rows(min_row=1, max_row=HEADER_SEARCH_ROWS):
+        labels = _populated(row)
+        if len(labels) >= minimum:
+            yield labels[0].row, labels
+
+
+def _locate_header(sheet) -> tuple[int, list[int]] | None:
+    """Finds the header row of a sheet and its gene-symbol columns.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
     Returns:
         A tuple of the header row index and the gene-symbol column indices, or
         None when no gene-symbol column appears within the search window.
     """
-    for row in sheet.iter_rows(min_row=1, max_row=HEADER_SEARCH_ROWS):
-        columns = [cell.column for cell in row if is_gene_header(cell.value)]
+    for row_index, labels in _candidate_header_rows(sheet):
+        columns = [cell.column for cell in labels if is_gene_header(cell.value)]
         if columns:
-            return row[0].row, columns
+            return row_index, columns
     return None
+
+
+def _gene_header_rows(sheet) -> set[int]:
+    """Reports every header-shaped row of the search window holding a gene-column label.
+
+    Rows that are not header-shaped are ignored. A caption is never a rival
+    header, so one that reads as a gene label must not cost the sheet its scan.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
+    Returns:
+        The row indices of the candidate header rows carrying a gene label.
+    """
+    return {
+        row_index
+        for row_index, labels in _candidate_header_rows(sheet)
+        if any(is_gene_header(cell.value) for cell in labels)
+    }
+
+
+def _scannable_header(sheet) -> tuple[int, list[int]] | None:
+    """Locates the gene-symbol columns of a sheet, but only when the choice is unambiguous.
+
+    `_locate_header` returns the first header-shaped row carrying a gene label,
+    so on its own it cannot tell that it settled on the wrong one. A gene label
+    sitting outside the row it chose means the choice is not trustworthy, and a
+    sheet whose gene column may be the wrong column is left unscanned, not scanned
+    from a guessed column. Both listing and scanning gate on this one function, so
+    a sheet can never be reported unscannable yet still contribute findings.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
+    Returns:
+        The header row index and gene-symbol column indices, or None when no gene
+        column is found or the located row does not account for every gene label.
+    """
+    located = _locate_header(sheet)
+    if located is None:
+        return None
+    header_row, gene_columns = located
+    if _gene_header_rows(sheet) > {header_row}:
+        return None
+    return header_row, gene_columns
+
+
+def _gene_columns_are_locatable(sheet) -> bool:
+    """Reports whether a sheet has an unambiguously locatable gene-symbol column.
+
+    Args:
+        sheet: An openpyxl worksheet.
+
+    Returns:
+        True when the sheet can be scanned with confidence.
+    """
+    return _scannable_header(sheet) is not None
+
+
+def _scannable_titles(workbook) -> list[str]:
+    """Names the sheets of an already-loaded workbook that carry a locatable gene column.
+
+    Args:
+        workbook: An openpyxl workbook opened with `data_only=True`.
+
+    Returns:
+        Titles of sheets carrying an unambiguously locatable gene-symbol column.
+    """
+    return [sheet.title for sheet in workbook.worksheets if _gene_columns_are_locatable(sheet)]
 
 
 def sheets_with_gene_columns(path: Path | str) -> list[str]:
     """Names the sheets a scan would actually inspect.
 
-    A workbook whose gene column was never located must not be reported as
-    clean. The caller uses this to tell "nothing failed" apart from "nothing
-    was checked".
+    A workbook whose gene column was never located, or was located ambiguously,
+    must not be reported as clean. The caller uses this to tell "nothing failed"
+    apart from "nothing was checked".
 
     Args:
         path: Path to an `.xlsx` workbook.
 
     Returns:
-        Titles of sheets carrying a locatable gene-symbol column.
+        Titles of sheets carrying an unambiguously locatable gene-symbol column.
     """
-    workbook = load_workbook(path, data_only=True)
-    return [sheet.title for sheet in workbook.worksheets if _locate_header(sheet)]
+    return _scannable_titles(load_workbook(path, data_only=True))
 
 
-def scan_workbook(path: Path | str) -> list[CorruptionFinding]:
-    """Scans every gene-symbol column of a workbook for corrupted cells.
+def _findings_in(workbook) -> list[CorruptionFinding]:
+    """Collects the corrupted-cell findings of an already-loaded workbook.
 
     Args:
-        path: Path to an `.xlsx` workbook.
+        workbook: An openpyxl workbook opened with `data_only=True`.
 
     Returns:
-        Findings in sheet then row order. A sheet with no gene-symbol column is
-        skipped entirely, so genuine date columns are never reported.
+        Findings in sheet then row order.
     """
-    workbook = load_workbook(path, data_only=True)
     findings: list[CorruptionFinding] = []
 
     for sheet in workbook.worksheets:
-        located = _locate_header(sheet)
-        if located is None:
+        scannable = _scannable_header(sheet)
+        if scannable is None:
             continue
-        header_row, gene_columns = located
+        header_row, gene_columns = scannable
 
         for row in sheet.iter_rows(min_row=header_row + 1):
             for cell in row:
@@ -261,3 +403,35 @@ def scan_workbook(path: Path | str) -> list[CorruptionFinding]:
                 )
 
     return findings
+
+
+def scan_workbook(path: Path | str) -> list[CorruptionFinding]:
+    """Scans every gene-symbol column of a workbook for corrupted cells.
+
+    Args:
+        path: Path to an `.xlsx` workbook.
+
+    Returns:
+        Findings in sheet then row order. A sheet with no gene-symbol column is
+        skipped entirely, so genuine date columns are never reported.
+    """
+    return _findings_in(load_workbook(path, data_only=True))
+
+
+def scan_and_locate(path: Path | str) -> tuple[list[str], list[CorruptionFinding]]:
+    """Loads a workbook once, returning both its scannable sheets and its findings.
+
+    `sheets_with_gene_columns` and `scan_workbook` each open the workbook. A real
+    supplement runs to tens of thousands of rows, so a caller that needs both, as
+    the scan command does, parses it twice. This parses it once.
+
+    Args:
+        path: Path to an `.xlsx` workbook.
+
+    Returns:
+        A tuple of the titles of sheets carrying an unambiguously locatable
+        gene-symbol column and the corruption findings, identical to calling
+        `sheets_with_gene_columns` and `scan_workbook` in turn.
+    """
+    workbook = load_workbook(path, data_only=True)
+    return _scannable_titles(workbook), _findings_in(workbook)

@@ -21,8 +21,15 @@ import json
 import subprocess
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
-from integrity.models import CellLineStatus, CellLineVerdict, RridStatus, RridVerdict
+from integrity.models import (
+    CellLineStatus,
+    CellLineVerdict,
+    RegistryUnavailableError,
+    RridStatus,
+    RridVerdict,
+)
 
 EXTRACTION_SCHEMA = {
     "type": "object",
@@ -44,8 +51,16 @@ ResolveCellLine = Callable[[str], CellLineVerdict]
 ResolveRrid = Callable[[str], RridVerdict]
 
 
+MAX_EXTRACTION_TOKENS = 4096
+DEFAULT_MODEL = "claude-haiku-4-5"
+
+
 class HeadlessError(RuntimeError):
     """A `claude -p` invocation did not return a usable answer."""
+
+
+class ExtractionError(RuntimeError):
+    """An Anthropic Messages extraction did not return a usable answer."""
 
 
 @dataclass(frozen=True)
@@ -59,6 +74,23 @@ class Paper:
 
     paper_id: str
     text: str
+
+
+@dataclass(frozen=True)
+class Extraction:
+    """The entities one paper named, and the token cost of reading them.
+
+    Attributes:
+        cell_lines: Every cell-line name found, verbatim, in the order seen.
+        rrids: Every RRID found, verbatim, in the order seen.
+        input_tokens: Tokens the model read.
+        output_tokens: Tokens the model wrote.
+    """
+
+    cell_lines: tuple[str, ...]
+    rrids: tuple[str, ...]
+    input_tokens: int
+    output_tokens: int
 
 
 @dataclass(frozen=True)
@@ -82,9 +114,16 @@ class CorpusReport:
     failed: tuple[str, ...] = field(default=())
 
     @property
-    def prevalence(self) -> float:
-        """Fraction of scanned papers naming a problematic cell line."""
-        return self.papers_with_problematic_line / self.papers if self.papers else 0.0
+    def prevalence(self) -> float | None:
+        """Fraction of scanned papers naming a problematic cell line.
+
+        None when no paper was scanned: an empty run has no rate to report, and a
+        zero would be indistinguishable from scanning a full corpus and finding
+        nothing wrong.
+        """
+        if not self.papers:
+            return None
+        return self.papers_with_problematic_line / self.papers
 
 
 def build_command(prompt: str, schema: dict, model: str = "haiku") -> list[str]:
@@ -125,9 +164,11 @@ def parse_headless(raw: dict) -> tuple[dict, float]:
         A tuple of the structured output and the invocation cost in USD.
 
     Raises:
-        HeadlessError: When the invocation failed, or returned no structured
-            output. `is_error` is authoritative; `subtype` reports success even
-            for a call that never reached the model.
+        HeadlessError: When the invocation failed, returned no structured output,
+            or returned one that violates the extraction schema. `is_error` is
+            authoritative; `subtype` reports success even for a call that never
+            reached the model. Validating the shape here keeps a single malformed
+            extraction from raising an uncaught error that aborts the whole scan.
     """
     if raw.get("is_error"):
         raise HeadlessError(raw.get("result", "headless invocation failed"))
@@ -135,8 +176,16 @@ def parse_headless(raw: dict) -> tuple[dict, float]:
     structured = raw.get("structured_output")
     if structured is None:
         raise HeadlessError("headless invocation returned no structured_output")
+    if not isinstance(structured, dict):
+        raise HeadlessError(f"structured_output was not an object: {structured!r}")
+    for field_name in ("cell_lines", "rrids"):
+        values = structured.get(field_name, [])
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise HeadlessError(f"structured_output.{field_name} was not a list of strings")
 
-    return structured, float(raw.get("total_cost_usd", 0.0))
+    raw_cost = raw.get("total_cost_usd")
+    cost = float(raw_cost) if raw_cost is not None else 0.0
+    return structured, cost
 
 
 def run_headless(paper: Paper) -> dict:
@@ -149,16 +198,85 @@ def run_headless(paper: Paper) -> dict:
         The parsed JSON body of the invocation.
 
     Raises:
-        HeadlessError: When the subprocess fails or writes unparsable output.
+        HeadlessError: When the subprocess cannot be launched, fails, or writes
+            unparsable output. A missing `claude` binary raises `FileNotFoundError`
+            from `subprocess.run`; left uncaught it aborts the whole corpus run.
     """
     command = build_command(EXTRACTION_PROMPT + paper.text, EXTRACTION_SCHEMA)
-    completed = subprocess.run(
-        command, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False
-    )
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False
+        )
+    except OSError as error:
+        raise HeadlessError(f"{paper.paper_id}: could not launch claude: {error}") from error
     try:
         return json.loads(completed.stdout)
     except json.JSONDecodeError as error:
         raise HeadlessError(f"{paper.paper_id}: unparsable output: {completed.stderr}") from error
+
+
+def extract_via_api(paper: Paper, *, client: Any | None = None, model: str = DEFAULT_MODEL) -> Extraction:
+    """Extracts the entities a paper names using the Anthropic Messages API.
+
+    Claude reads the Methods prose and reports the cell-line and RRID names it
+    finds. It is never asked whether an entity is valid: that is decided by the
+    registries. A structured-output schema constrains the reply to two lists of
+    strings, so a well-formed answer never needs parsing heuristics.
+
+    Args:
+        paper: The paper whose Methods prose should be read.
+        client: An Anthropic client. Built from the environment when omitted, so
+            production reads `ANTHROPIC_API_KEY` while tests inject a fake and
+            never touch the network. The `anthropic` package is imported only on
+            that fallback, so the CLI path never loads it.
+        model: The model alias. Extraction is mechanical, so the cheapest tier
+            fits, matching the deliberate choice of the subprocess path.
+
+    Returns:
+        The entities found and the token usage of the call.
+
+    Raises:
+        ExtractionError: When the model declined, returned no text, or returned
+            text that is not the two lists of strings the schema requires. A
+            failure on one paper is a result to record, never an answer to trust.
+    """
+    if client is None:
+        import anthropic
+
+        client = anthropic.Anthropic()
+
+    response = client.messages.create(
+        model=model,
+        max_tokens=MAX_EXTRACTION_TOKENS,
+        messages=[{"role": "user", "content": EXTRACTION_PROMPT + paper.text}],
+        output_config={"format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA}},
+    )
+
+    if getattr(response, "stop_reason", None) == "refusal":
+        raise ExtractionError(f"{paper.paper_id}: the model declined to answer")
+
+    text = next((block.text for block in response.content if block.type == "text"), None)
+    if text is None:
+        raise ExtractionError(f"{paper.paper_id}: the model returned no text")
+
+    try:
+        structured = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ExtractionError(f"{paper.paper_id}: unparsable output") from error
+
+    if not isinstance(structured, dict):
+        raise ExtractionError(f"{paper.paper_id}: output was not an object")
+    for field_name in ("cell_lines", "rrids"):
+        values = structured.get(field_name, [])
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise ExtractionError(f"{paper.paper_id}: {field_name} was not a list of strings")
+
+    return Extraction(
+        cell_lines=tuple(structured.get("cell_lines", ())),
+        rrids=tuple(structured.get("rrids", ())),
+        input_tokens=response.usage.input_tokens,
+        output_tokens=response.usage.output_tokens,
+    )
 
 
 def scan_corpus(
@@ -176,8 +294,9 @@ def scan_corpus(
         rrids: RRID resolver. Defaults to the live SciCrunch oracle.
 
     Returns:
-        Aggregate prevalence. Papers whose extraction failed are listed in
-        `failed` and excluded from the denominator, never counted as clean.
+        Aggregate prevalence. A paper whose extraction or registry adjudication
+        fails is listed in `failed` and excluded from the denominator, never
+        counted as clean; a failure on one paper never loses the rest of the run.
     """
     if cells is None:
         from integrity.oracles.cellosaurus import live_cellosaurus
@@ -198,25 +317,24 @@ def scan_corpus(
     for paper in papers:
         try:
             structured, paper_cost = parse_headless(run(paper))
-        except HeadlessError:
+            problematic = [
+                name
+                for name in _unique(structured.get("cell_lines", ()))
+                if cells(name).status is CellLineStatus.PROBLEMATIC
+            ]
+            unregistered_here = sum(
+                rrids(identifier).status is RridStatus.UNREGISTERED
+                for identifier in _unique(structured.get("rrids", ()))
+            )
+        except (HeadlessError, RegistryUnavailableError):
             failed.append(paper.paper_id)
             continue
 
         scanned += 1
         cost += paper_cost
-
-        problematic = [
-            name
-            for name in _unique(structured.get("cell_lines", ()))
-            if cells(name).status is CellLineStatus.PROBLEMATIC
-        ]
         mentions += len(problematic)
         flagged_papers += bool(problematic)
-
-        unregistered += sum(
-            rrids(identifier).status is RridStatus.UNREGISTERED
-            for identifier in _unique(structured.get("rrids", ()))
-        )
+        unregistered += unregistered_here
 
     return CorpusReport(
         papers=scanned,

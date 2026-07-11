@@ -7,12 +7,14 @@ registry's own prose explanation. A tool that reads a `problematic` field gets
 `None` for every line, contaminated or not, and silently passes them all.
 """
 
+import time
 from collections.abc import Callable
 from typing import Any
 
 import httpx
 
 from integrity.models import CellLineStatus, CellLineVerdict
+from integrity.oracles.transport import SleepFn, with_retry
 
 CELLOSAURUS_BASE_URL = "https://api.cellosaurus.org"
 
@@ -86,20 +88,39 @@ class CellosaurusOracle:
         return CellLineVerdict(query=query, status=CellLineStatus.OK, accession=accession)
 
 
-def live_cellosaurus(timeout: float = 10.0) -> CellosaurusOracle:
+def _json_getter(client: httpx.Client, sleep: SleepFn) -> GetFn:
+    """Builds a getter that retries transient failures and degrades to a typed error.
+
+    Args:
+        client: The HTTP client to issue requests through.
+        sleep: Blocking sleep used between retries, injectable for tests.
+
+    Returns:
+        A callable taking a path and query parameters and returning parsed JSON.
+    """
+
+    def get(path: str, params: dict[str, Any]) -> dict[str, Any]:
+        def call() -> dict[str, Any]:
+            response = client.get(path, params=params)
+            response.raise_for_status()
+            return response.json()
+
+        return with_retry(call, sleep=sleep)
+
+    return get
+
+
+def live_cellosaurus(timeout: float = 10.0, sleep: SleepFn = time.sleep) -> CellosaurusOracle:
     """Builds an oracle bound to the public Cellosaurus API.
 
     Args:
         timeout: Per-request timeout in seconds.
+        sleep: Blocking sleep used between retries.
 
     Returns:
-        A `CellosaurusOracle` issuing real HTTP requests.
+        A `CellosaurusOracle` issuing real HTTP requests that degrade to a typed
+        `RegistryUnavailableError` when the registry cannot be reached, so a caller
+        can tell an outage from a line the registry does not record.
     """
     client = httpx.Client(base_url=CELLOSAURUS_BASE_URL, timeout=timeout)
-
-    def get(path: str, params: dict[str, Any]) -> dict[str, Any]:
-        response = client.get(path, params=params)
-        response.raise_for_status()
-        return response.json()
-
-    return CellosaurusOracle(get=get)
+    return CellosaurusOracle(get=_json_getter(client, sleep))

@@ -6,9 +6,10 @@ of SEPTIN2 but *also* an alias of SEPTIN6, so checking aliases before previous
 symbols resolves SEPT2 to the wrong gene.
 """
 
+import httpx
 import pytest
 
-from integrity.oracles.hgnc import HGNC_TIERS, HgncOracle
+from integrity.oracles.hgnc import HGNC_TIERS, HgncOracle, _json_fetcher
 from integrity.models import SymbolStatus
 
 
@@ -83,6 +84,21 @@ def test_march1_resolves_to_marchf1_via_previous_symbol():
     assert verdict.status is SymbolStatus.RENAMED
     assert verdict.resolved_symbol == "MARCHF1"
     assert verdict.is_valid
+
+
+def test_marc1_resolves_to_mtarc1_via_previous_symbol():
+    """`1-Mar` reconstructs to MARCH1 or MARC1. Both are real, so both need an oracle."""
+    oracle, seen = _oracle(
+        {"fetch/prev_symbol/MARC1": _docs({"symbol": "MTARC1", "hgnc_id": "HGNC:26189"})}
+    )
+
+    verdict = oracle.resolve("MARC1")
+
+    assert verdict.status is SymbolStatus.RENAMED
+    assert verdict.resolved_symbol == "MTARC1"
+    assert verdict.hgnc_id == "HGNC:26189"
+    assert verdict.is_valid, "MARC1 is a real gene and must never be flagged"
+    assert seen == ["fetch/symbol/MARC1", "fetch/prev_symbol/MARC1"]
 
 
 def test_alias_only_symbol_resolves_at_the_third_tier():
@@ -175,6 +191,108 @@ def test_a_repeated_unknown_symbol_is_also_fetched_once():
     oracle.resolve("2-Sep")
 
     assert len(seen) == len(HGNC_TIERS), "a negative answer is cached too"
+
+
+def _transport_oracle(responder):
+    """Builds an oracle over the real retrying fetcher and a stubbed transport.
+
+    Args:
+        responder: Callable taking an `httpx.Request` and returning a response,
+            or raising a transport error.
+
+    Returns:
+        A tuple of (oracle, list of requested paths, list of slept durations).
+    """
+    paths = []
+    slept = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        return responder(request)
+
+    client = httpx.Client(
+        base_url="https://rest.genenames.org", transport=httpx.MockTransport(handler)
+    )
+    return HgncOracle(fetch=_json_fetcher(client, slept.append)), paths, slept
+
+
+def test_a_rate_limited_request_is_retried_and_then_resolves():
+    """One 429 anywhere in a scan must not lose the symbol it was asking about."""
+    replies = [
+        httpx.Response(429),
+        httpx.Response(200, json=_docs({"symbol": "TP53", "hgnc_id": "HGNC:11998"})),
+    ]
+    oracle, paths, slept = _transport_oracle(lambda request: replies.pop(0))
+
+    verdict = oracle.resolve("TP53")
+
+    assert verdict.status is SymbolStatus.APPROVED
+    assert verdict.resolved_symbol == "TP53"
+    assert paths == ["/fetch/symbol/TP53", "/fetch/symbol/TP53"], "the 429 must be retried"
+    assert slept == [pytest.approx(0.5)], "the retry must back off before re-asking"
+
+
+def test_a_permanently_rate_limited_symbol_reports_the_registry_unavailable():
+    """A 429 that outlives the retries must not abort the scan with a traceback."""
+    oracle, paths, slept = _transport_oracle(lambda request: httpx.Response(429))
+
+    verdict = oracle.resolve("SEPT18")
+
+    assert verdict.status is SymbolStatus.UNAVAILABLE
+    assert not verdict.is_valid, "an unreachable registry never validates a symbol"
+    assert "unavailable" in verdict.note.lower() or "reach" in verdict.note.lower()
+    assert len(paths) == 3, "three attempts, then give up"
+    assert slept == [pytest.approx(0.5), pytest.approx(1.0)]
+
+
+def test_an_unreachable_registry_is_not_mistaken_for_an_unknown_symbol():
+    """UNKNOWN means HGNC disowned the token. UNAVAILABLE means HGNC never answered."""
+    oracle, _, _ = _transport_oracle(lambda request: httpx.Response(429))
+
+    assert oracle.resolve("2-Sep").status is not SymbolStatus.UNKNOWN
+
+
+def test_a_connection_error_reports_the_registry_unavailable():
+    def refuse(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    oracle, paths, _ = _transport_oracle(refuse)
+
+    verdict = oracle.resolve("TP53")
+
+    assert verdict.status is SymbolStatus.UNAVAILABLE
+    assert len(paths) == 3
+
+
+def test_an_unreachable_symbol_stops_at_the_first_tier():
+    """A tier that never answered cannot be ruled out, so the next tier proves nothing."""
+    oracle, paths, _ = _transport_oracle(lambda request: httpx.Response(503))
+
+    oracle.resolve("SEPT2")
+
+    assert {path for path in paths} == {"/fetch/symbol/SEPT2"}
+
+
+def test_a_retry_after_header_is_honoured_over_the_backoff():
+    replies = [
+        httpx.Response(429, headers={"Retry-After": "3"}),
+        httpx.Response(200, json=_docs({"symbol": "TP53", "hgnc_id": "HGNC:11998"})),
+    ]
+    oracle, _, slept = _transport_oracle(lambda request: replies.pop(0))
+
+    oracle.resolve("TP53")
+
+    assert slept == [pytest.approx(3.0)]
+
+
+def test_an_unreachable_symbol_is_asked_once():
+    """A thousand flagged cells must not each re-hammer a registry that is already down."""
+    oracle, paths, _ = _transport_oracle(lambda request: httpx.Response(429))
+
+    oracle.resolve("SEPT18")
+    oracle.resolve("SEPT18")
+
+    assert len(paths) == 3
 
 
 @pytest.mark.network

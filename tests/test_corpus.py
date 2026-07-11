@@ -18,9 +18,16 @@ from integrity.corpus import (
     Paper,
     build_command,
     parse_headless,
+    run_headless,
     scan_corpus,
 )
-from integrity.models import CellLineStatus, CellLineVerdict, RridStatus, RridVerdict
+from integrity.models import (
+    CellLineStatus,
+    CellLineVerdict,
+    RegistryUnavailableError,
+    RridStatus,
+    RridVerdict,
+)
 
 
 def _ok(structured, cost=0.01):
@@ -127,10 +134,69 @@ def test_scan_corpus_records_a_failed_paper_without_counting_it_clean():
     assert report.prevalence == pytest.approx(1.0)
 
 
-def test_prevalence_of_an_empty_corpus_is_zero_not_a_crash():
+def test_prevalence_of_an_empty_corpus_is_none_not_a_misleading_zero():
+    """0.0 reads as `scanned everything, found nothing`. Nothing was scanned."""
     cells, rrids = _oracles()
 
     report = scan_corpus([], run=lambda p: _ok({}), cells=cells, rrids=rrids)
 
     assert report.papers == 0
-    assert report.prevalence == 0.0
+    assert report.prevalence is None
+
+
+def test_parse_headless_treats_a_null_cost_as_zero():
+    """`claude -p` can report `total_cost_usd: null`; float(None) once crashed the scan."""
+    structured, cost = parse_headless(_ok({"cell_lines": [], "rrids": []}, cost=None))
+
+    assert structured == {"cell_lines": [], "rrids": []}
+    assert cost == 0.0
+
+
+@pytest.mark.parametrize(
+    "structured",
+    [
+        {"cell_lines": None, "rrids": []},
+        {"cell_lines": ["HeLa", 5], "rrids": []},
+        {"cell_lines": [], "rrids": "RRID:AB_1"},
+        ["HeLa"],
+    ],
+)
+def test_parse_headless_rejects_a_structured_output_that_violates_the_schema(structured):
+    """A malformed extraction must fail one paper as HeadlessError, not raise an uncaught
+    TypeError that aborts the whole corpus once the per-paper except was narrowed."""
+    with pytest.raises(HeadlessError):
+        parse_headless(_ok(structured))
+
+
+def test_run_headless_converts_a_missing_binary_to_a_headless_error(monkeypatch):
+    """A missing `claude` binary raises FileNotFoundError. Uncaught, it lost the whole run."""
+
+    def boom(*args, **kwargs):
+        raise FileNotFoundError("[Errno 2] No such file or directory: 'claude'")
+
+    monkeypatch.setattr("integrity.corpus.subprocess.run", boom)
+
+    with pytest.raises(HeadlessError):
+        run_headless(Paper(paper_id="p1", text="text"))
+
+
+def test_scan_corpus_survives_a_registry_failure_on_one_paper():
+    """A registry outage on one paper once aborted the run and lost every scanned paper."""
+    papers = [Paper(paper_id="ok", text="We used HeLa."), Paper(paper_id="bad", text="We used KB.")]
+    outputs = {
+        "ok": _ok({"cell_lines": ["HeLa"], "rrids": []}),
+        "bad": _ok({"cell_lines": ["KB"], "rrids": []}),
+    }
+
+    def cells(name):
+        if name == "KB":
+            raise RegistryUnavailableError("the registry answered 503 after 3 attempts")
+        return CellLineVerdict(name, CellLineStatus.OK, "CVCL_0030")
+
+    def rrids(identifier):
+        return RridVerdict(identifier, RridStatus.UNREGISTERED, identifier)
+
+    report = scan_corpus(papers, run=lambda p: outputs[p.paper_id], cells=cells, rrids=rrids)
+
+    assert report.papers == 1, "the paper we could fully adjudicate is still scanned"
+    assert report.failed == ("bad",), "a registry failure loses one paper, not the corpus"

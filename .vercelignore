@@ -1,0 +1,12 @@
+.git
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.deepeval
+.atl
+tests
+docs
+hooks
+*.egg-info
+__pycache__
+app/fixtures/TableS1.xlsx
