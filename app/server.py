@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
@@ -48,6 +49,45 @@ INTERRUPTED = "The audit stopped before it had examined every cell."
 EXTRACTION_FAILED = "The manuscript's Methods could not be read into a list of entities."
 REGISTRY_TIMEOUT_SECONDS = 10.0
 DEFAULT_WORKBOOK = Path(__file__).parent / "fixtures" / "synthetic_demo.xlsx"
+
+LANDING_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INTEGRITY</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center;
+         justify-content: center; background: #0b0b0f; color: #e7e7ea;
+         font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  main { max-width: 46rem; padding: 2.5rem 1.5rem; }
+  h1 { font-size: 2rem; letter-spacing: 0.04em; margin: 0 0 0.75rem; }
+  p { line-height: 1.65; color: #b9b9c2; }
+  a { color: #8fd0c8; text-decoration: none; border-bottom: 1px solid #2c3a38; }
+  a:hover { border-bottom-color: #8fd0c8; }
+  code { background: #15151b; padding: 0.15rem 0.4rem; border-radius: 4px; }
+  ul { list-style: none; padding: 0; margin: 1.5rem 0 0; }
+  li { margin: 0.55rem 0; }
+  .muted { color: #6b6b76; font-size: 0.85rem; margin-top: 2rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>INTEGRITY</h1>
+  <p>Forensic validation of the biological entities a manuscript names, checked
+     against authoritative registries (HGNC, Cellosaurus, SciCrunch). It reports
+     what the registries know and never accuses an author.</p>
+  <ul>
+    <li>Live workbook audit (streams): <a href="/api/audit">/api/audit</a></li>
+    <li>Methods-prose scan: <code>POST /api/corpus</code> with <code>{"text": "..."}</code></li>
+    <li>API reference: <a href="/docs">/docs</a></li>
+    <li>Source: <a href="https://github.com/javierdejesusda/integrity">github.com/javierdejesusda/integrity</a></li>
+  </ul>
+  <p class="muted">Every finding is a flag for human review. Nothing here asserts fault.</p>
+</main>
+</body>
+</html>"""
 
 Event = dict[str, Any]
 Emit = Callable[[Event], None]
@@ -649,6 +689,11 @@ def create_app(
                 client.close()
 
     app = FastAPI(title="INTEGRITY", lifespan=lifespan)
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> str:
+        """Serves a static landing page that points to the live endpoints."""
+        return LANDING_HTML
 
     @app.get("/api/audit")
     def audit(request: Request) -> EventSourceResponse:

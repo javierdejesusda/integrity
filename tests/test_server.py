@@ -525,6 +525,20 @@ def test_the_server_builds_one_registry_client_for_the_whole_process(workbook):
     assert registry_client.is_closed, "the process must not leak its registry client"
 
 
+def test_the_root_page_describes_the_tool_and_links_the_endpoints(workbook):
+    app = create_app(workbook=workbook)
+
+    with TestClient(app) as client:
+        response = client.get("/")
+
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    body = response.text
+    assert "INTEGRITY" in body
+    assert "/api/audit" in body
+    assert "github.com/javierdejesusda/integrity" in body
+
+
 def test_the_audit_stops_asking_questions_once_nobody_is_listening(workbook):
     fetch, calls = _fetch()
     cancelled = threading.Event()
